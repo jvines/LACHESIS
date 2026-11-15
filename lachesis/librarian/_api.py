@@ -545,8 +545,8 @@ class Librarian:
         self._coord = SkyCoord(ra=ra, dec=dec, unit="deg")
         self._ignore = set(ignore)
         # [Fe/H] prior configuration.
-        #   feh_source: "hypatia" -> Hypatia for [Fe/H] (survey fallback on miss),
-        #               surveys for Teff/logg; "survey" -> surveys only.
+        #   feh_source: "hypatia" -> Hypatia first (Teff/logg/[Fe/H] if all three,
+        #               else its [Fe/H] over the survey chain); "survey" -> surveys only.
         self._feh_source = feh_source
         self._hypatia_statistic = hypatia_statistic
         self._hypatia_uncertainty = hypatia_uncertainty
@@ -1378,60 +1378,81 @@ class Librarian:
     def _query_spectroscopic_priors(self):
         """Assemble spectroscopic priors (Teff, logg, [Fe/H]).
 
-        Teff/logg come from the survey priority chain (first match wins):
-        PASTEL > APOGEE DR17 > GALAH DR3 > RAVE DR6 > LAMOST DR11.
+        With ``feh_source="hypatia"`` (the default) Hypatia is the first link.
+        The composition query runs once per star. If Hypatia also gives Teff
+        and logg (``/star/`` endpoint, 150 K and 0.3 dex errors) alongside
+        [Fe/H], it is the hit: source "Hypatia". Otherwise the survey chain
+        supplies Teff/logg (first match wins):
+        PASTEL > APOGEE DR17 > GALAH DR3 > RAVE DR6 > LAMOST DR11,
+        and the Hypatia [Fe/H] overrides the chain's.
 
-        [Fe/H] depends on ``feh_source``:
-          * "hypatia" (default), the Hypatia Catalog, a multi-study
-            high-resolution-spectroscopy compilation whose spread gives a
-            realistic σ; falls back to the survey-chain [Fe/H] on a Hypatia
-            miss.
-          * "survey", use the survey-chain [Fe/H] (legacy behaviour).
+        ``feh_source="survey"`` never queries Hypatia: the survey chain
+        supplies all three parameters.
         """
-        base = None
-        for query_fn, source_name in [
-            (self._query_pastel, "PASTEL"),
-            (self._query_apogee, "APOGEE_DR17"),
-            (self._query_galah, "GALAH_DR3"),
-            (self._query_rave, "RAVE_DR6"),
-            (self._query_lamost, "LAMOST_DR11"),
-        ]:
-            result = query_fn()
-            if result is not None:
-                result["source"] = source_name
-                base = result
-                logger.info("Spectroscopic params from %s", source_name)
-                break
-
+        hyp = None
         if self._feh_source == "hypatia":
             hyp = self._query_hypatia()
-            if hyp is not None:
-                if base is None:
-                    base = {"teff": None, "teff_err": None,
-                            "logg": None, "logg_err": None,
-                            "source": None}
-                base["feh"] = hyp["feh"]
-                base["feh_err"] = hyp["feh_err"]
-                base["feh_source"] = "Hypatia"
-                base["feh_n_meas"] = hyp["n_meas"]
-                base["feh_solarnorm"] = hyp["solarnorm"]
-                base["feh_statistic"] = hyp["statistic"]
-                base["feh_uncertainty"] = hyp["uncertainty"]
-                logger.info("[Fe/H] from Hypatia: %.3f ± %.3f (n=%d, %s)",
-                            hyp["feh"], hyp["feh_err"], hyp["n_meas"],
-                            hyp["matched_name"])
+
+        base = None
+        if hyp is not None:
+            star = self._query_hypatia_star()
+            if (star is not None and star["teff"] is not None
+                    and star["logg"] is not None):
+                base = {k: star[k] for k in
+                        ("teff", "teff_err", "logg", "logg_err")}
+                base["source"] = "Hypatia"
+                logger.info("Spectroscopic params from Hypatia")
+
+        if base is None:
+            for query_fn, source_name in [
+                (self._query_pastel, "PASTEL"),
+                (self._query_apogee, "APOGEE_DR17"),
+                (self._query_galah, "GALAH_DR3"),
+                (self._query_rave, "RAVE_DR6"),
+                (self._query_lamost, "LAMOST_DR11"),
+            ]:
+                result = query_fn()
+                if result is not None:
+                    result["source"] = source_name
+                    base = result
+                    logger.info("Spectroscopic params from %s", source_name)
+                    break
+
+        if hyp is not None:
+            if base is None:
+                base = {"teff": None, "teff_err": None,
+                        "logg": None, "logg_err": None,
+                        "source": None}
+            base["feh"] = hyp["feh"]
+            base["feh_err"] = hyp["feh_err"]
+            base["feh_source"] = "Hypatia"
+            base["feh_n_meas"] = hyp["n_meas"]
+            base["feh_solarnorm"] = hyp["solarnorm"]
+            base["feh_statistic"] = hyp["statistic"]
+            base["feh_uncertainty"] = hyp["uncertainty"]
+            logger.info("[Fe/H] from Hypatia: %.3f ± %.3f (n=%d, %s)",
+                        hyp["feh"], hyp["feh_err"], hyp["n_meas"],
+                        hyp["matched_name"])
 
         self._spectroscopic_params = base
 
-    def _query_hypatia(self) -> dict | None:
-        """Query the Hypatia Catalog for [Fe/H] using the configured options."""
-        from lachesis.librarian._hypatia import query_hypatia_feh
+    def _hypatia_names(self) -> list[str]:
         names = []
         tmass = self._ids.get("2MASS") if self._ids else None
         if tmass:
             names.append(f"2MASS J{tmass}")
+        return names
+
+    def _query_hypatia_star(self) -> dict | None:
+        """Query the Hypatia Catalog for Teff and logg."""
+        from lachesis.librarian._hypatia import query_hypatia_star
+        return query_hypatia_star(self._gaia_id, self._hypatia_names())
+
+    def _query_hypatia(self) -> dict | None:
+        """Query the Hypatia Catalog for [Fe/H] using the configured options."""
+        from lachesis.librarian._hypatia import query_hypatia_feh
         return query_hypatia_feh(
-            self._gaia_id, names,
+            self._gaia_id, self._hypatia_names(),
             statistic=self._hypatia_statistic,
             uncertainty=self._hypatia_uncertainty,
             solarnorm=self._hypatia_solarnorm,
