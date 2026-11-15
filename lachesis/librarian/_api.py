@@ -28,6 +28,9 @@ from . import _cds
 
 logger = logging.getLogger(__name__)
 
+# LAMOST DR11 LRS stellar parameters for A, F, G and K stars.
+_LAMOST_TABLE = "V/162/dr11sl"
+
 warnings.filterwarnings("ignore", category=UserWarning, append=True)
 
 # Local Vizier instance, never mutate the module-level singleton, which is
@@ -1436,100 +1439,134 @@ class Librarian:
         )
 
     def _query_apogee(self) -> dict | None:
-        """Query APOGEE DR17 via VizieR (III/286).
+        """Query APOGEE DR17 via VizieR (III/286/catalog), crossmatched on the
+        Gaia DR3 source_id (the ``GaiaEDR3`` column).
 
-        Crossmatches via 2MASS ID. Rejects entries with ASPCAPFLAG != 0.
-        Uses [M/H] as proxy for [Fe/H] (close enough for priors).
-        """
-        tmass_id = self._ids.get("2MASS")
-        if tmass_id is None:
-            return None
-
-        try:
-            cat = _with_timeout(
-                Vizier.query_constraints,
-                catalog="III/286/allstars", **{"2MASS": str(tmass_id)},
-            )
-            if not cat or len(cat[0]) == 0:
-                return None
-
-            row = cat[0][0]
-
-            # Reject flagged entries
-            flag = _col(row, "ASPCAPFLAG")
-            if flag is not None and int(flag) != 0:
-                return None
-
-            teff = _col(row, "Teff")
-            teff_e = _col(row, "e_Teff")
-            logg = _col(row, "logg")
-            logg_e = _col(row, "e_logg")
-            mh = _col(row, "__M_H_")
-            mh_e = _col(row, "e__M_H_")
-
-            if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, mh)):
-                return None
-
-            return {
-                "teff": float(teff),
-                "teff_err": float(teff_e) if teff_e is not None else 100.0,
-                "logg": float(logg),
-                "logg_err": float(logg_e) if logg_e is not None else 0.2,
-                "feh": float(mh),
-                "feh_err": float(mh_e) if mh_e is not None else 0.1,
-            }
-        except Exception as e:
-            logger.warning("APOGEE DR17 query failed: %s", e)
-            return None
-
-    def _query_galah(self) -> dict | None:
-        """Query GALAH DR3 via VizieR (J/MNRAS/506/150).
-
-        Pre-matched to Gaia DR3 source_id. Rejects entries with quality flags.
+        III/286/allstars is not a VizieR table, and a ``2MASS=`` constraint
+        names no column, which VizieR silently ignores (unfiltered rows).
+        The error and quality columns are non-default and requested here;
+        ``SNR`` orders the several ASPCAP entries a star may have.
         """
         if self._gaia_id is None:
             return None
 
         try:
+            v = _cds.MirroredVizier(
+                columns=["*", "e_Teff", "e_logg", "[Fe/H]", "e_[Fe/H]",
+                         "f_[Fe/H]", "SNR"],
+                timeout=60,
+            )
+            v.ROW_LIMIT = 50
             cat = _with_timeout(
-                Vizier.query_constraints,
-                catalog="J/MNRAS/506/150/catalog",
-                Source=str(self._gaia_id),
+                v.query_constraints,
+                catalog="III/286/catalog", GaiaEDR3=str(self._gaia_id),
             )
             if not cat or len(cat[0]) == 0:
                 return None
 
-            row = cat[0][0]
+            tbl = cat[0]
+            if "SNR" in tbl.colnames:
+                tbl.sort("SNR")
+                tbl.reverse()
+            return self._parse_apogee(tbl[0])
+        except Exception as e:
+            logger.warning("APOGEE DR17 query failed: %s", e)
+            return None
 
-            # Quality flags: reject if flagged
-            flag_sp = _col(row, "flag_sp")
-            flag_fe_h = _col(row, "flag_fe_h")
-            if flag_sp is not None and int(flag_sp) != 0:
+    @staticmethod
+    def _parse_apogee(row) -> dict | None:
+        """Parse one APOGEE DR17 row (III/286/catalog).
+
+        Returns the direct [Fe/H], gated on ``f_[Fe/H] == 0``. AFlag is not a
+        gate: its ASPCAP info bits fire on otherwise good stars.
+        """
+        fe_flag = _col(row, "f_[Fe/H]")
+        if fe_flag is not None:
+            try:
+                if int(fe_flag) != 0:
+                    return None
+            except (TypeError, ValueError):
+                pass
+
+        teff = _col(row, "Teff")
+        teff_e = _col(row, "e_Teff")
+        logg = _col(row, "logg")
+        logg_e = _col(row, "e_logg")
+        feh = _col(row, "[Fe/H]")
+        feh_e = _col(row, "e_[Fe/H]")
+
+        if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
+            return None
+
+        return {
+            "teff": float(teff),
+            "teff_err": float(teff_e) if teff_e is not None else 100.0,
+            "logg": float(logg),
+            "logg_err": float(logg_e) if logg_e is not None else 0.2,
+            "feh": float(feh),
+            "feh_err": float(feh_e) if feh_e is not None else 0.1,
+        }
+
+    def _query_galah(self) -> dict | None:
+        """Query GALAH DR3 via VizieR (J/MNRAS/506/150/stars), crossmatched on
+        the Gaia DR3 source_id (the ``GaiaEDR3`` column).
+
+        The ``.../catalog`` subtable does not exist and ``Source=`` names no
+        column. The error and flag columns are non-default for this table and
+        must be requested explicitly.
+        """
+        if self._gaia_id is None:
+            return None
+
+        try:
+            v = _cds.MirroredVizier(
+                columns=["*", "e_Teff", "e_logg", "e_[Fe/H]", "Flagsp",
+                         "q_[Fe/H]"],
+                timeout=60,
+            )
+            v.ROW_LIMIT = 50
+            cat = _with_timeout(
+                v.query_constraints,
+                catalog="J/MNRAS/506/150/stars", GaiaEDR3=str(self._gaia_id),
+            )
+            if not cat or len(cat[0]) == 0:
                 return None
-            if flag_fe_h is not None and int(flag_fe_h) != 0:
-                return None
-
-            teff = _col(row, "Teff")
-            teff_e = _col(row, "e_Teff")
-            logg = _col(row, "logg")
-            logg_e = _col(row, "e_logg")
-            feh = _col(row, "fe_h")
-            feh_e = _col(row, "e_fe_h")
-
-            if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
-                return None
-
-            return {
-                "teff": float(teff),
-                "teff_err": float(teff_e) if teff_e is not None else 100.0,
-                "logg": float(logg),
-                "logg_err": float(logg_e) if logg_e is not None else 0.2,
-                "feh": float(feh),
-                "feh_err": float(feh_e) if feh_e is not None else 0.1,
-            }
+            return self._parse_galah(cat[0][0])
         except Exception as e:
             logger.warning("GALAH DR3 query failed: %s", e)
             return None
+
+    @staticmethod
+    def _parse_galah(row) -> dict | None:
+        """Parse one GALAH DR3 row (J/MNRAS/506/150/stars): reject a flagged
+        solution (``Flagsp != 0``) or [Fe/H] (``q_[Fe/H] != 0``)."""
+        for flag_col in ("Flagsp", "q_[Fe/H]"):
+            flag = _col(row, flag_col)
+            if flag is not None:
+                try:
+                    if int(flag) != 0:
+                        return None
+                except (TypeError, ValueError):
+                    pass
+
+        teff = _col(row, "Teff")
+        teff_e = _col(row, "e_Teff")
+        logg = _col(row, "logg")
+        logg_e = _col(row, "e_logg")
+        feh = _col(row, "[Fe/H]")
+        feh_e = _col(row, "e_[Fe/H]")
+
+        if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
+            return None
+
+        return {
+            "teff": float(teff),
+            "teff_err": float(teff_e) if teff_e is not None else 100.0,
+            "logg": float(logg),
+            "logg_err": float(logg_e) if logg_e is not None else 0.2,
+            "feh": float(feh),
+            "feh_err": float(feh_e) if feh_e is not None else 0.1,
+        }
 
     def _query_rave(self) -> dict | None:
         """Query RAVE DR6 for spectroscopic Teff, logg, [Fe/H]."""
@@ -1563,23 +1600,29 @@ class Librarian:
             return None
 
     def _query_lamost(self) -> dict | None:
-        """Query LAMOST DR9 stellar parameters via VizieR (V/162).
+        """Query LAMOST DR11 LRS AFGK parameters via VizieR (V/162/dr11sl).
 
         Crossmatches via positional cone search since LAMOST has no
-        pre-matched Gaia source_id. Requires SNR_g > 30.
+        pre-matched Gaia source_id. Requires SNR_g > 30. Asks for the
+        parameter table by name: a cone on all of V/162 answers with the
+        general LRS table (dr11l, no Teff/logg/[Fe/H]) first.
         """
         try:
             cats = _with_timeout(
                 Vizier.query_region,
-                self._coord, radius=self._search_radius, catalog="V/162",
+                self._coord, radius=self._search_radius, catalog=_LAMOST_TABLE,
             )
             if cats is None:
                 return None
-            if not cats or len(cats[0]) == 0:
+            try:
+                cat = cats[_LAMOST_TABLE]
+            except (TypeError, KeyError):
+                return None
+            if len(cat) == 0:
                 return None
 
-            cats[0].sort("_r")
-            row = cats[0][0]
+            cat.sort("_r")
+            row = cat[0]
 
             # SNR quality cut
             snrg = _col(row, "snrg")
@@ -1590,8 +1633,8 @@ class Librarian:
             teff_e = _col(row, "e_Teff")
             logg = _col(row, "logg")
             logg_e = _col(row, "e_logg")
-            feh = _col(row, "__Fe_H_")
-            feh_e = _col(row, "e__Fe_H_")
+            feh = _col(row, "[Fe/H]")
+            feh_e = _col(row, "e_[Fe/H]")
 
             if any(v is None for v in (teff, logg, feh)):
                 return None
@@ -1627,14 +1670,14 @@ class Librarian:
 
             teff = _col(row, "Teff")
             logg = _col(row, "logg")
-            feh = _col(row, "__Fe_H_")
+            feh = _col(row, "[Fe/H]")
 
             if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
                 return None
 
             teff_e = _col(row, "e_Teff")
             logg_e = _col(row, "e_logg")
-            feh_e = _col(row, "e__Fe_H_")
+            feh_e = _col(row, "e_[Fe/H]")
 
             return {
                 "teff": float(teff),
