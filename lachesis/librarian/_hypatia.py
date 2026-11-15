@@ -13,6 +13,8 @@ scale. Querying Hypatia for [Fe/H] gives two advantages over PASTEL:
 
 API notes (v2.2.0, verified 2026-05):
   * endpoint:  GET https://hypatiacatalog.com/hypatia/api/v2/composition
+  * Teff/logg: GET https://hypatiacatalog.com/hypatia/api/v2/star/?name=<name>
+    (see ``query_hypatia_star``)
   * no authentication, no rate limiting
   * query by any SIMBAD name; "Gaia DR3 <id>" and "2MASS J<id>" both resolve
   * the response's ``std`` field is BROKEN, it returns log10 of the std of the
@@ -32,6 +34,12 @@ from typing import Iterable
 logger = logging.getLogger(__name__)
 
 API_URL = "https://hypatiacatalog.com/hypatia/api/v2/composition"
+# Trailing slash required: without it the server answers 301.
+STAR_URL = "https://hypatiacatalog.com/hypatia/api/v2/star/"
+
+# Hypatia gives no errors on Teff/logg; these are PASTEL's compilation defaults.
+STAR_TEFF_ERR = 150.0
+STAR_LOGG_ERR = 0.3
 
 # Single-measurement systematic floor (dex). A lone study cannot capture
 # method-to-method systematics; the project's 70-star cross-comparison put the
@@ -150,6 +158,66 @@ def query_hypatia_feh(
             "statistic": statistic,
             "uncertainty": uncertainty,
             "matched_name": rec.get("name"),
+        }
+
+    return None
+
+
+def query_hypatia_star(
+    gaia_id: int | None = None,
+    names: Iterable[str] = (),
+    *,
+    timeout: float = 30.0,
+) -> dict | None:
+    """Query Hypatia for a star's Teff and logg. Returns None on miss/error.
+
+    Uses the ``/star/`` endpoint with the same name candidates, in the same
+    order, as ``query_hypatia_feh``. The response is a JSON list whose first
+    element carries ``status`` ("found" or "not-found"), ``teff`` and ``logg``
+    (float or null). Hypatia gives no errors on these, so the fixed
+    ``STAR_TEFF_ERR`` / ``STAR_LOGG_ERR`` are returned.
+
+    Returns
+    -------
+    dict | None
+        ``{"teff", "teff_err", "logg", "logg_err", "matched_name"}``; a value
+        Hypatia holds as null is ``None`` (and its error too). ``None`` when
+        no candidate name is found.
+    """
+    import requests
+
+    for qname in _name_candidates(gaia_id, names):
+        try:
+            resp = requests.get(STAR_URL, params={"name": qname},
+                                timeout=timeout)
+        except Exception as e:
+            logger.warning("Hypatia star request failed for %s: %s", qname, e)
+            continue
+        if resp.status_code != 200:
+            logger.warning("Hypatia star HTTP %s for %s", resp.status_code, qname)
+            continue
+        try:
+            payload = resp.json()
+        except Exception:
+            continue
+        rec = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(rec, dict) or rec.get("status") != "found":
+            continue
+
+        def _num(key):
+            v = rec.get(key)
+            try:
+                return float(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        teff, logg = _num("teff"), _num("logg")
+        return {
+            "teff": teff,
+            "teff_err": STAR_TEFF_ERR if teff is not None else None,
+            "logg": logg,
+            "logg_err": STAR_LOGG_ERR if logg is not None else None,
+            "matched_name": qname,
         }
 
     return None

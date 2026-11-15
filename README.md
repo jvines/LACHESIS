@@ -102,8 +102,8 @@ around the RA and DEC.
 Executing the previous block will start the photometry and stellar parameter
 retrieval routine. **LACHESIS** will query Gaia DR3 for parallax, then cross-match
 against 2MASS, WISE, SDSS, PanSTARRS, SkyMapper, GALEX, APASS, and Tycho-2 for
-broadband photometry. It will also search for spectroscopic priors in APOGEE,
-GALAH, RAVE, LAMOST, and PASTEL (in that priority order).
+broadband photometry. It will also search for spectroscopic priors in Hypatia,
+PASTEL, APOGEE, GALAH, RAVE, and LAMOST (in that priority order).
 
 If you want to check the retrieved magnitudes you can call the `print_mags`
 method from Star:

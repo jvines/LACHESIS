@@ -1553,3 +1553,178 @@ def test_query_survey_live(gaia_id, method):
     assert res is not None
     assert 3000 < res["teff"] < 8000 and res["logg"] is not None
     assert res["feh"] is not None and res["feh_err"] is not None
+
+
+# ── Hypatia as the first link of the spectroscopic chain ─────────────────────
+_HYP_FEH = {"feh": -0.02, "feh_err": 0.10, "n_meas": 5, "source": "Hypatia",
+            "solarnorm": "asplund09", "statistic": "median",
+            "uncertainty": "std", "matched_name": "Gaia DR3 12345"}
+_HYP_STAR = {"teff": 6075.0, "teff_err": 150.0, "logg": 4.37,
+             "logg_err": 0.3, "matched_name": "Gaia DR3 12345"}
+
+
+class _ChainRig:
+    """A Librarian whose Hypatia and survey links are counted fakes."""
+
+    def __init__(self, feh=_HYP_FEH, star=_HYP_STAR, feh_source="hypatia"):
+        self.calls = []
+        lib = _make_spectroscopic_lib()
+        lib._feh_source = feh_source
+        lib._ids["2MASS"] = "12345678+1234567"
+
+        def rec(name, ret):
+            def fn(*a, **k):
+                self.calls.append(name)
+                return dict(ret) if isinstance(ret, dict) else ret
+            return fn
+
+        lib._query_hypatia = rec("hyp_feh", feh)
+        lib._query_hypatia_star = rec("hyp_star", star)
+        lib._query_pastel = rec("pastel", {
+            "teff": 5900.0, "teff_err": 150.0, "logg": 4.4, "logg_err": 0.3,
+            "feh": 0.0, "feh_err": 0.15})
+        for n in ("apogee", "galah", "rave", "lamost"):
+            setattr(lib, f"_query_{n}", rec(n, None))
+        self.lib = lib
+
+    def run(self):
+        self.lib._query_spectroscopic_priors()
+        return self.lib._spectroscopic_params
+
+
+class TestHypatiaFirst:
+    def test_found_with_teff_logg_wins(self):
+        rig = _ChainRig()
+        sp = rig.run()
+        assert sp["source"] == "Hypatia"
+        assert sp["teff"] == 6075.0 and sp["teff_err"] == 150.0
+        assert sp["logg"] == 4.37 and sp["logg_err"] == 0.3
+        assert sp["feh"] == -0.02 and sp["feh_err"] == 0.10
+        assert sp["feh_source"] == "Hypatia" and sp["feh_n_meas"] == 5
+        assert rig.calls == ["hyp_feh", "hyp_star"]  # no later link called
+
+    def test_found_without_teff_logg_continues_chain(self):
+        star = {"teff": None, "teff_err": None, "logg": 4.37,
+                "logg_err": 0.3, "matched_name": "x"}
+        rig = _ChainRig(star=star)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["teff"] == 5900.0
+        assert sp["feh"] == -0.02 and sp["feh_source"] == "Hypatia"
+        assert rig.calls.count("hyp_feh") == 1 and "pastel" in rig.calls
+
+    def test_star_not_found_continues_chain(self):
+        rig = _ChainRig(star=None)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL"
+        assert sp["feh"] == -0.02 and sp["feh_source"] == "Hypatia"
+
+    def test_not_found_at_all_is_the_survey_chain(self):
+        rig = _ChainRig(feh=None, star=None)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["feh"] == 0.0
+        assert "feh_source" not in sp
+        assert "hyp_star" not in rig.calls
+
+    def test_survey_mode_never_queries_hypatia(self):
+        rig = _ChainRig(feh_source="survey")
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["feh"] == 0.0
+        assert "hyp_feh" not in rig.calls and "hyp_star" not in rig.calls
+
+    def test_one_composition_request_per_star(self, monkeypatch):
+        from lachesis.librarian import _hypatia
+
+        n = {"comp": 0}
+
+        def fake_feh(*a, **k):
+            n["comp"] += 1
+            return dict(_HYP_FEH)
+
+        monkeypatch.setattr(_hypatia, "query_hypatia_feh", fake_feh)
+        monkeypatch.setattr(_hypatia, "query_hypatia_star",
+                            lambda *a, **k: None)
+        lib = _make_spectroscopic_lib()
+        n["comp"] = 0  # construction already ran the chain once
+        lib._query_pastel = lambda: None
+        for nme in ("apogee", "galah", "rave", "lamost"):
+            setattr(lib, f"_query_{nme}", lambda: None)
+        lib._query_spectroscopic_priors()
+        assert n["comp"] == 1
+        assert lib._spectroscopic_params["feh"] == -0.02
+
+
+class _Resp:
+    def __init__(self, payload, status=200):
+        self._p, self.status_code = payload, status
+
+    def json(self):
+        return self._p
+
+
+class TestQueryHypatiaStar:
+    def test_found(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        seen = []
+
+        def fake_get(url, params=None, timeout=None):
+            seen.append((url, params))
+            return _Resp([{"status": "found", "teff": 6075.0, "logg": 4.37}])
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        out = query_hypatia_star(1779546757669063552, ["2MASS J1"])
+        assert seen == [("https://hypatiacatalog.com/hypatia/api/v2/star/",
+                         {"name": "Gaia DR3 1779546757669063552"})]
+        assert out["teff"] == 6075.0 and out["teff_err"] == 150.0
+        assert out["logg"] == 4.37 and out["logg_err"] == 0.3
+
+    def test_not_found_tries_next_name_then_none(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        names = []
+
+        def fake_get(url, params=None, timeout=None):
+            names.append(params["name"])
+            return _Resp([{"status": "not-found", "teff": None, "logg": None}])
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        assert query_hypatia_star(6031016407317733376, ["2MASS J2"]) is None
+        assert names == ["Gaia DR3 6031016407317733376", "2MASS J2"]
+
+    def test_null_values_and_errors(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        monkeypatch.setattr(requests, "get", lambda *a, **k: _Resp(
+            [{"status": "found", "teff": 5000.0, "logg": None}]))
+        out = query_hypatia_star(1)
+        assert out["teff"] == 5000.0 and out["logg"] is None
+        assert out["logg_err"] is None
+
+        def boom(*a, **k):
+            raise requests.ConnectionError("down")
+
+        monkeypatch.setattr(requests, "get", boom)
+        assert query_hypatia_star(1) is None
+
+
+@pytest.mark.skipif(
+    os.environ.get("LACHESIS_LIVE_TESTS", "0") in ("0", "", "false", "False"),
+    reason="hits the live Hypatia API; set LACHESIS_LIVE_TESTS=1 to run")
+def test_hypatia_first_live_hd209458():
+    """HD 209458 / Gaia DR3 1779546757669063552: Teff 6075, logg 4.37."""
+    from lachesis.librarian._hypatia import query_hypatia_star
+
+    out = query_hypatia_star(1779546757669063552)
+    assert out is not None
+    assert out["teff"] == pytest.approx(6075.0)
+    assert out["logg"] == pytest.approx(4.37)
+    assert query_hypatia_star(6031016407317733376) is None
+    lib = _make_spectroscopic_lib()
+    lib._gaia_id = 1779546757669063552
+    lib._ids = {}
+    lib._query_spectroscopic_priors()
+    sp = lib._spectroscopic_params
+    assert sp["source"] == "Hypatia" and sp["feh_source"] == "Hypatia"
