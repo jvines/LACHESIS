@@ -157,3 +157,26 @@ def test_crossmatch_goes_straight_to_fallback_while_esa_is_down():
     lja.assert_not_called()
     needed = fb.call_args.args[0]
     assert needed and "Gaia" not in needed
+
+
+def test_http_error_retries_async_without_tripping(real_esa):
+    # requests.HTTPError is an OSError, but it means ESA answered (full sync
+    # queue), not that the host is unreachable.
+    import requests
+    job = MagicMock()
+    job.get_results.return_value = Table({"source_id": [5]})
+    with patch.object(_api.Gaia, "launch_job",
+                      side_effect=requests.HTTPError("503")), \
+            patch.object(_api.Gaia, "launch_job_async", return_value=job):
+        assert _api._esa_first_row("SELECT 1") == {"source_id": 5}
+    assert not _cds.breaker.is_down(_ESA_HOST)
+
+
+def test_empty_mirror_cone_is_confirmed_with_esa():
+    # CDS primary down, a mirror answers an empty cone: not proof of absence.
+    _cds.breaker.trip(_api._PRIMARY_VIZIER, "test")
+    with patch.object(_cds, "MirroredVizier", _vizier_with([Table({"Source": []})])), \
+            patch.object(_api, "_esa_first_row",
+                         return_value={"source_id": 777, "ang_sep": 1e-5}) as esa:
+        assert _api._resolve_source_id(COORD, RADIUS) == 777
+    esa.assert_called_once()

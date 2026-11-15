@@ -157,7 +157,13 @@ def _esa_attempt(func):
         return None, "unreachable"
     except Exception as e:
         logger.warning("Query failed: %s", e)
-        # ConnectionError and TimeoutError (also requests') are OSErrors.
+        # ConnectionError and TimeoutError (also requests') are OSErrors, but
+        # so is an HTTP error status, which means the archive answered (a full
+        # sync queue): that one is "error", so the async retry still runs.
+        import urllib.error
+        import requests
+        if isinstance(e, (requests.HTTPError, urllib.error.HTTPError)):
+            return None, "error"
         return None, "unreachable" if isinstance(e, OSError) else "error"
 
 
@@ -321,12 +327,13 @@ def _resolve_source_id(coord, radius):
         _cds.MirroredVizier(columns=["Source", "+_r"]).query_region,
         coord, radius=radius, catalog="I/355/gaiadr3",
     )
-    if cats is not None:
+    if cats is not None and not _mirror_empty(cats):
         if len(cats) == 0 or len(cats[0]) == 0:
             return None
         cats[0].sort("_r")
         return int(cats[0]["Source"][0])
-    logger.warning("VizieR Gaia cone failed; trying the ESA archive")
+    logger.warning("VizieR Gaia cone %s; trying the ESA archive",
+                   "failed" if cats is None else "was empty on a mirror")
     sid = _esa_cone_source_id(coord.ra.deg, coord.dec.deg,
                               radius.to(u.deg).value)
     if sid is None:
