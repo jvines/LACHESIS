@@ -1,10 +1,13 @@
 """Tests for the Librarian, all network calls mocked."""
 
+import os
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import numpy as np
 import numpy.ma as ma
 import pytest
+import astropy.units as u
+from astropy.coordinates import SkyCoord
 from astropy.table import Table
 
 from lachesis.librarian import (
@@ -929,8 +932,8 @@ def _make_lamost_row(
             "e_Teff": [e_teff],
             "logg": [logg],
             "e_logg": [e_logg],
-            "__Fe_H_": [feh],
-            "e__Fe_H_": [e_feh],
+            "[Fe/H]": [feh],
+            "e_[Fe/H]": [e_feh],
             "snrg": [snrg],
             "_r": [r],
         }
@@ -949,7 +952,7 @@ def _make_pastel_row(
     data = {
         "Teff": [teff],
         "logg": [logg],
-        "__Fe_H_": [feh],
+        "[Fe/H]": [feh],
         "_r": [r],
     }
     if e_teff is not None:
@@ -957,7 +960,7 @@ def _make_pastel_row(
     if e_logg is not None:
         data["e_logg"] = [e_logg]
     if e_feh is not None:
-        data["e__Fe_H_"] = [e_feh]
+        data["e_[Fe/H]"] = [e_feh]
     return Table(data)
 
 
@@ -1151,14 +1154,48 @@ class TestQueryRAVE:
         assert result is None
 
 
+class _TableList(dict):
+    """The parts of astroquery's TableList the librarian uses: int and key
+    indexing, in VizieR's table order."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return dict.__getitem__(self, key)
+
+
 class TestQueryLAMOST:
+    def test_lamost_reads_parameter_table(self):
+        # A cone on all of V/162 answers with the general LRS table (dr11l,
+        # no Teff/logg/[Fe/H]) first and dr11sl after it.
+        general = Table({"_r": [0.1], "snrg": [46.3], "ObsID": [1]})
+        params = Table({"_r": [0.1], "snrg": [46.34], "Teff": [5534.95],
+                        "logg": [4.695], "[Fe/H]": [0.088]})
+        asked = {}
+
+        def fake(coord, radius=None, catalog=None):
+            asked["catalog"] = catalog
+            if catalog == "V/162":
+                return _TableList({"V/162/dr11l": general,
+                                   "V/162/dr11sl": params})
+            return _TableList({catalog: params})
+
+        lib = _make_spectroscopic_lib()
+        with patch("lachesis.librarian.Vizier.query_region", side_effect=fake):
+            res = lib._query_lamost()
+        assert res is not None
+        assert asked["catalog"] == "V/162/dr11sl"
+        assert res["teff"] == pytest.approx(5534.95)
+        assert res["logg"] == pytest.approx(4.695)
+        assert res["feh"] == pytest.approx(0.088)
+
     def test_lamost_success(self):
         lamost = _make_lamost_row()
 
         lib = _make_spectroscopic_lib()
         with patch(
             "lachesis.librarian.Vizier.query_region",
-            return_value=[lamost],
+            return_value=_TableList({"V/162/dr11sl": lamost}),
         ):
             result = lib._query_lamost()
 
@@ -1172,7 +1209,7 @@ class TestQueryLAMOST:
         lib = _make_spectroscopic_lib()
         with patch(
             "lachesis.librarian.Vizier.query_region",
-            return_value=[lamost],
+            return_value=_TableList({"V/162/dr11sl": lamost}),
         ):
             result = lib._query_lamost()
 
@@ -1222,7 +1259,7 @@ class TestQueryPASTEL:
 
     def test_pastel_missing_param(self):
         """If a core param is None, return None."""
-        data = {"Teff": [5900.0], "__Fe_H_": [0.0], "_r": [0.3]}
+        data = {"Teff": [5900.0], "[Fe/H]": [0.0], "_r": [0.3]}
         # No logg column at all
         pastel = Table(data)
 
@@ -1460,3 +1497,19 @@ class TestSpectroscopicPriority:
         # Should have fallen through to RAVE
         assert lib.spectroscopic_params is not None
         assert lib.spectroscopic_params["source"] == "RAVE_DR6"
+
+
+@pytest.mark.skipif(
+    os.environ.get("LACHESIS_LIVE_TESTS", "0") in ("0", "", "false", "False"),
+    reason="hits the live VizieR archive; set LACHESIS_LIVE_TESTS=1 to run")
+def test_query_lamost_live():
+    """Per-star LAMOST DR11 (V/162/dr11sl cone), Gaia DR3 1898291470849457024:
+    Teff 5534.95, logg 4.695, [Fe/H] 0.088. The cone on all of V/162 parsed the
+    general table and never returned a prior."""
+    lib = _make_spectroscopic_lib()
+    lib._coord = SkyCoord(331.712489, 30.364975, unit="deg")
+    lib._search_radius = 3 * u.arcsec
+    res = lib._query_lamost()
+    assert res is not None
+    assert res["teff"] == pytest.approx(5534.95, abs=0.1)
+    assert res["feh"] == pytest.approx(0.088, abs=1e-3)
