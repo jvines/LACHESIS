@@ -136,18 +136,75 @@ def _tap_query(service, query, timeout=_QUERY_TIMEOUT):
 _GAIA_ZP_ERR = {"G": 0.0027553202, "BP": 0.0027901700, "RP": 0.0037793818}
 
 
+_ESA_HOST = "gea.esac.esa.int"
+
+
+class GaiaQueryError(RuntimeError):
+    """Gaia could not be queried (every route failed), as opposed to the
+    queried source being absent from the catalogue."""
+
+
+def _esa_attempt(func):
+    """Run one ESA query. Returns (table, kind): kind is "ok", "unreachable"
+    (timeout or connection failure) or "error" (the service answered badly)."""
+    from concurrent.futures import TimeoutError as FuturesTimeout
+
+    future = _TIMEOUT_POOL.submit(func)
+    try:
+        return future.result(timeout=_QUERY_TIMEOUT), "ok"
+    except FuturesTimeout:
+        logger.warning("Query timed out after %ds", _QUERY_TIMEOUT)
+        return None, "unreachable"
+    except Exception as e:
+        logger.warning("Query failed: %s", e)
+        # ConnectionError and TimeoutError (also requests') are OSErrors, but
+        # so is an HTTP error status, which means the archive answered (a full
+        # sync queue): that one is "error", so the async retry still runs.
+        import urllib.error
+        import requests
+        if isinstance(e, (requests.HTTPError, urllib.error.HTTPError)):
+            return None, "error"
+        return None, "unreachable" if isinstance(e, OSError) else "error"
+
+
+def _esa_table(adql, *, sync_first=True):
+    """Run an ADQL query on the ESA Gaia archive behind the circuit breaker.
+
+    Returns an astropy Table, or None on failure. While the host is marked
+    down nothing is sent. A timeout or connection error trips the breaker
+    for CDS_DOWN_SECONDS and skips the async retry, which exists for a full
+    sync queue, not for an unreachable host. Success resets the breaker.
+    """
+    if _cds.breaker.is_down(_ESA_HOST):
+        logger.info("ESA Gaia archive marked down; skipping query")
+        return None
+    if sync_first:
+        res, kind = _esa_attempt(lambda: Gaia.launch_job(adql).get_results())
+        if kind == "ok":
+            _cds.breaker.reset(_ESA_HOST)
+            return res
+        if kind == "unreachable":
+            _cds.breaker.trip(_ESA_HOST, "timeout or no connection")
+            return None
+        logger.warning("ESA sync query failed; retrying as an async job")
+    res, kind = _esa_attempt(lambda: Gaia.launch_job_async(adql).get_results())
+    if kind == "ok":
+        _cds.breaker.reset(_ESA_HOST)
+    elif kind == "unreachable":
+        _cds.breaker.trip(_ESA_HOST, "timeout or no connection")
+    return res
+
+
 def _esa_first_row(adql):
     """First row of an ESA Gaia archive query as a dict.
 
     Sync first, as it is several times faster than an async job; async is the
     retry, since ESA rejects sync jobs once its sync queue is full. Returns
-    None when both fail, {} when the query returns no rows. Masked cells
-    become None, as ``_col`` returns for a masked VizieR cell.
+    None when the archive fails or is marked down, {} when the query returns
+    no rows. Masked cells become None, as ``_col`` returns for a masked
+    VizieR cell.
     """
-    res = _with_timeout(lambda: Gaia.launch_job(adql).get_results())
-    if res is None:
-        logger.warning("ESA sync query failed; retrying as an async job")
-        res = _tap_query(Gaia, adql)
+    res = _esa_table(adql)
     if res is None:
         return None
     if len(res) == 0:
@@ -255,6 +312,36 @@ def _esa_cone_source_id(ra, dec, radius_deg):
         "WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), "
         f"CIRCLE('ICRS', {ra}, {dec}, {radius_deg})) ORDER BY ang_sep ASC")
     return int(row["source_id"]) if row else row
+
+
+def _resolve_source_id(coord, radius):
+    """Nearest Gaia DR3 source_id to ``coord`` within ``radius`` (Quantity).
+
+    The single resolver: VizieR first (mirrors and breaker via MirroredVizier,
+    cone sorted by separation), the ESA archive only when VizieR fails.
+    Returns None when no source lies within the radius. Raises GaiaQueryError
+    when VizieR and ESA both fail, so "service down" is never confused with
+    "no source here".
+    """
+    cats = _with_timeout(
+        _cds.MirroredVizier(columns=["Source", "+_r"]).query_region,
+        coord, radius=radius, catalog="I/355/gaiadr3",
+    )
+    if cats is not None and not _mirror_empty(cats):
+        if len(cats) == 0 or len(cats[0]) == 0:
+            return None
+        cats[0].sort("_r")
+        return int(cats[0]["Source"][0])
+    logger.warning("VizieR Gaia cone %s; trying the ESA archive",
+                   "failed" if cats is None else "was empty on a mirror")
+    sid = _esa_cone_source_id(coord.ra.deg, coord.dec.deg,
+                              radius.to(u.deg).value)
+    if sid is None:
+        raise GaiaQueryError(
+            f"Gaia source resolution failed on VizieR and the ESA archive "
+            f"at ({coord.ra.deg:.5f}, {coord.dec.deg:.5f}); the services are "
+            f"unreachable, which is not the same as no source being there")
+    return sid or None
 
 
 from ._qc import (
@@ -503,34 +590,18 @@ class Librarian:
     # ── Gaia ID resolution ───────────────────────────────────────
 
     def _resolve_gaia_id(self):
-        """Find Gaia DR3 source_id via VizieR cone search if not provided.
+        """Find Gaia DR3 source_id if not provided (see ``_resolve_source_id``).
 
-        Falls back to an ESA Gaia archive cone search when VizieR fails.
+        Raises GaiaQueryError when VizieR and ESA both fail; a position with
+        no Gaia source leaves ``_gaia_id`` None.
         """
         if self._gaia_id is not None:
             return
-        cats = _with_timeout(
-            _cds.MirroredVizier(columns=["Source", "+_r"]).query_region,
-            self._coord, radius=self._search_radius, catalog="I/355/gaiadr3",
-        )
-        if cats is None:
-            logger.warning("VizieR Gaia cone failed; trying the ESA archive")
-            sid = _esa_cone_source_id(self._coord.ra.deg, self._coord.dec.deg,
-                                      self._search_radius.to(u.deg).value)
-            if sid is None:
-                logger.warning("Gaia ID resolution failed on VizieR and ESA")
-                return
-            if sid == {}:
-                logger.warning("No Gaia DR3 source within search radius")
-                return
-            self._gaia_id = sid
+        self._gaia_id = _resolve_source_id(self._coord, self._search_radius)
+        if self._gaia_id is None:
+            logger.warning("No Gaia DR3 source within search radius")
         else:
-            if len(cats) == 0 or len(cats[0]) == 0:
-                logger.warning("No Gaia DR3 source within search radius")
-                return
-            cats[0].sort("_r")
-            self._gaia_id = int(cats[0]["Source"][0])
-        logger.info("Resolved Gaia DR3 ID: %d", self._gaia_id)
+            logger.info("Resolved Gaia DR3 ID: %d", self._gaia_id)
 
     # ── Gaia stellar parameters ──────────────────────────────────
 
@@ -664,7 +735,7 @@ class Librarian:
             return
 
         self._ids["Gaia"] = self._gaia_id
-        tap_down = False
+        tap_down = _cds.breaker.is_down(_ESA_HOST)
         xmatch_needed = []
 
         for cat_name, cat_def in _CATALOGS.items():
@@ -686,7 +757,7 @@ class Librarian:
                 f"WHERE xmatch.source_id = {int(self._gaia_id)}"
             )
 
-            result = _tap_query(Gaia, query)
+            result = _esa_table(query, sync_first=False)
             if result is None:
                 tap_down = True
                 xmatch_needed.append(cat_name)
@@ -1072,7 +1143,7 @@ class Librarian:
             f"WHERE xmatch.source_id = {int(self._gaia_id)}"
         )
 
-        result = _tap_query(Gaia, query)
+        result = _esa_table(query, sync_first=False)
         if result is None:
             self._query_failed("APASS")
             return
