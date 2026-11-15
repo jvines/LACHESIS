@@ -822,8 +822,13 @@ class TestLibrarianIntegration:
         # TESS should not have been queried via MAST
         assert "TESS" not in lib.magnitudes
 
-    def test_no_gaia_id_graceful(self):
+    def test_gaia_unreachable_raises_not_empty_success(self):
+        # VizieR and ESA both down is not "no Gaia source here": it must
+        # raise, never finish with zero magnitudes as if it succeeded.
+        from lachesis.librarian import GaiaQueryError
+
         with (
+            pytest.raises(GaiaQueryError),
             patch("lachesis.librarian.Vizier.query_region", return_value=None),
             patch(
                 "lachesis.librarian.Vizier.query_constraints", return_value=None
@@ -835,11 +840,7 @@ class TestLibrarianIntegration:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, verbose=False)
-
-        assert lib.gaia_id is None
-        assert lib.parallax is None
-        assert len(lib.magnitudes) == 0
+            Librarian(0.0, 0.0, verbose=False)
 
 
 # ── Spectroscopic query tests ────────────────────────────────────
