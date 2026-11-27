@@ -28,6 +28,9 @@ from . import _cds
 
 logger = logging.getLogger(__name__)
 
+# LAMOST DR11 LRS stellar parameters for A, F, G and K stars.
+_LAMOST_TABLE = "V/162/dr11sl"
+
 warnings.filterwarnings("ignore", category=UserWarning, append=True)
 
 # Local Vizier instance, never mutate the module-level singleton, which is
@@ -136,18 +139,75 @@ def _tap_query(service, query, timeout=_QUERY_TIMEOUT):
 _GAIA_ZP_ERR = {"G": 0.0027553202, "BP": 0.0027901700, "RP": 0.0037793818}
 
 
+_ESA_HOST = "gea.esac.esa.int"
+
+
+class GaiaQueryError(RuntimeError):
+    """Gaia could not be queried (every route failed), as opposed to the
+    queried source being absent from the catalogue."""
+
+
+def _esa_attempt(func):
+    """Run one ESA query. Returns (table, kind): kind is "ok", "unreachable"
+    (timeout or connection failure) or "error" (the service answered badly)."""
+    from concurrent.futures import TimeoutError as FuturesTimeout
+
+    future = _TIMEOUT_POOL.submit(func)
+    try:
+        return future.result(timeout=_QUERY_TIMEOUT), "ok"
+    except FuturesTimeout:
+        logger.warning("Query timed out after %ds", _QUERY_TIMEOUT)
+        return None, "unreachable"
+    except Exception as e:
+        logger.warning("Query failed: %s", e)
+        # ConnectionError and TimeoutError (also requests') are OSErrors, but
+        # so is an HTTP error status, which means the archive answered (a full
+        # sync queue): that one is "error", so the async retry still runs.
+        import urllib.error
+        import requests
+        if isinstance(e, (requests.HTTPError, urllib.error.HTTPError)):
+            return None, "error"
+        return None, "unreachable" if isinstance(e, OSError) else "error"
+
+
+def _esa_table(adql, *, sync_first=True):
+    """Run an ADQL query on the ESA Gaia archive behind the circuit breaker.
+
+    Returns an astropy Table, or None on failure. While the host is marked
+    down nothing is sent. A timeout or connection error trips the breaker
+    for CDS_DOWN_SECONDS and skips the async retry, which exists for a full
+    sync queue, not for an unreachable host. Success resets the breaker.
+    """
+    if _cds.breaker.is_down(_ESA_HOST):
+        logger.info("ESA Gaia archive marked down; skipping query")
+        return None
+    if sync_first:
+        res, kind = _esa_attempt(lambda: Gaia.launch_job(adql).get_results())
+        if kind == "ok":
+            _cds.breaker.reset(_ESA_HOST)
+            return res
+        if kind == "unreachable":
+            _cds.breaker.trip(_ESA_HOST, "timeout or no connection")
+            return None
+        logger.warning("ESA sync query failed; retrying as an async job")
+    res, kind = _esa_attempt(lambda: Gaia.launch_job_async(adql).get_results())
+    if kind == "ok":
+        _cds.breaker.reset(_ESA_HOST)
+    elif kind == "unreachable":
+        _cds.breaker.trip(_ESA_HOST, "timeout or no connection")
+    return res
+
+
 def _esa_first_row(adql):
     """First row of an ESA Gaia archive query as a dict.
 
     Sync first, as it is several times faster than an async job; async is the
     retry, since ESA rejects sync jobs once its sync queue is full. Returns
-    None when both fail, {} when the query returns no rows. Masked cells
-    become None, as ``_col`` returns for a masked VizieR cell.
+    None when the archive fails or is marked down, {} when the query returns
+    no rows. Masked cells become None, as ``_col`` returns for a masked
+    VizieR cell.
     """
-    res = _with_timeout(lambda: Gaia.launch_job(adql).get_results())
-    if res is None:
-        logger.warning("ESA sync query failed; retrying as an async job")
-        res = _tap_query(Gaia, adql)
+    res = _esa_table(adql)
     if res is None:
         return None
     if len(res) == 0:
@@ -255,6 +315,36 @@ def _esa_cone_source_id(ra, dec, radius_deg):
         "WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), "
         f"CIRCLE('ICRS', {ra}, {dec}, {radius_deg})) ORDER BY ang_sep ASC")
     return int(row["source_id"]) if row else row
+
+
+def _resolve_source_id(coord, radius):
+    """Nearest Gaia DR3 source_id to ``coord`` within ``radius`` (Quantity).
+
+    The single resolver: VizieR first (mirrors and breaker via MirroredVizier,
+    cone sorted by separation), the ESA archive only when VizieR fails.
+    Returns None when no source lies within the radius. Raises GaiaQueryError
+    when VizieR and ESA both fail, so "service down" is never confused with
+    "no source here".
+    """
+    cats = _with_timeout(
+        _cds.MirroredVizier(columns=["Source", "+_r"]).query_region,
+        coord, radius=radius, catalog="I/355/gaiadr3",
+    )
+    if cats is not None and not _mirror_empty(cats):
+        if len(cats) == 0 or len(cats[0]) == 0:
+            return None
+        cats[0].sort("_r")
+        return int(cats[0]["Source"][0])
+    logger.warning("VizieR Gaia cone %s; trying the ESA archive",
+                   "failed" if cats is None else "was empty on a mirror")
+    sid = _esa_cone_source_id(coord.ra.deg, coord.dec.deg,
+                              radius.to(u.deg).value)
+    if sid is None:
+        raise GaiaQueryError(
+            f"Gaia source resolution failed on VizieR and the ESA archive "
+            f"at ({coord.ra.deg:.5f}, {coord.dec.deg:.5f}); the services are "
+            f"unreachable, which is not the same as no source being there")
+    return sid or None
 
 
 from ._qc import (
@@ -455,8 +545,8 @@ class Librarian:
         self._coord = SkyCoord(ra=ra, dec=dec, unit="deg")
         self._ignore = set(ignore)
         # [Fe/H] prior configuration.
-        #   feh_source: "hypatia" -> Hypatia for [Fe/H] (survey fallback on miss),
-        #               surveys for Teff/logg; "survey" -> surveys only.
+        #   feh_source: "hypatia" -> Hypatia first (Teff/logg/[Fe/H] if all three,
+        #               else its [Fe/H] over the survey chain); "survey" -> surveys only.
         self._feh_source = feh_source
         self._hypatia_statistic = hypatia_statistic
         self._hypatia_uncertainty = hypatia_uncertainty
@@ -503,34 +593,18 @@ class Librarian:
     # ── Gaia ID resolution ───────────────────────────────────────
 
     def _resolve_gaia_id(self):
-        """Find Gaia DR3 source_id via VizieR cone search if not provided.
+        """Find Gaia DR3 source_id if not provided (see ``_resolve_source_id``).
 
-        Falls back to an ESA Gaia archive cone search when VizieR fails.
+        Raises GaiaQueryError when VizieR and ESA both fail; a position with
+        no Gaia source leaves ``_gaia_id`` None.
         """
         if self._gaia_id is not None:
             return
-        cats = _with_timeout(
-            _cds.MirroredVizier(columns=["Source", "+_r"]).query_region,
-            self._coord, radius=self._search_radius, catalog="I/355/gaiadr3",
-        )
-        if cats is None:
-            logger.warning("VizieR Gaia cone failed; trying the ESA archive")
-            sid = _esa_cone_source_id(self._coord.ra.deg, self._coord.dec.deg,
-                                      self._search_radius.to(u.deg).value)
-            if sid is None:
-                logger.warning("Gaia ID resolution failed on VizieR and ESA")
-                return
-            if sid == {}:
-                logger.warning("No Gaia DR3 source within search radius")
-                return
-            self._gaia_id = sid
+        self._gaia_id = _resolve_source_id(self._coord, self._search_radius)
+        if self._gaia_id is None:
+            logger.warning("No Gaia DR3 source within search radius")
         else:
-            if len(cats) == 0 or len(cats[0]) == 0:
-                logger.warning("No Gaia DR3 source within search radius")
-                return
-            cats[0].sort("_r")
-            self._gaia_id = int(cats[0]["Source"][0])
-        logger.info("Resolved Gaia DR3 ID: %d", self._gaia_id)
+            logger.info("Resolved Gaia DR3 ID: %d", self._gaia_id)
 
     # ── Gaia stellar parameters ──────────────────────────────────
 
@@ -664,7 +738,7 @@ class Librarian:
             return
 
         self._ids["Gaia"] = self._gaia_id
-        tap_down = False
+        tap_down = _cds.breaker.is_down(_ESA_HOST)
         xmatch_needed = []
 
         for cat_name, cat_def in _CATALOGS.items():
@@ -686,7 +760,7 @@ class Librarian:
                 f"WHERE xmatch.source_id = {int(self._gaia_id)}"
             )
 
-            result = _tap_query(Gaia, query)
+            result = _esa_table(query, sync_first=False)
             if result is None:
                 tap_down = True
                 xmatch_needed.append(cat_name)
@@ -1072,7 +1146,7 @@ class Librarian:
             f"WHERE xmatch.source_id = {int(self._gaia_id)}"
         )
 
-        result = _tap_query(Gaia, query)
+        result = _esa_table(query, sync_first=False)
         if result is None:
             self._query_failed("APASS")
             return
@@ -1304,60 +1378,81 @@ class Librarian:
     def _query_spectroscopic_priors(self):
         """Assemble spectroscopic priors (Teff, logg, [Fe/H]).
 
-        Teff/logg come from the survey priority chain (first match wins):
-        PASTEL > APOGEE DR17 > GALAH DR3 > RAVE DR6 > LAMOST DR11.
+        With ``feh_source="hypatia"`` (the default) Hypatia is the first link.
+        The composition query runs once per star. If Hypatia also gives Teff
+        and logg (``/star/`` endpoint, 150 K and 0.3 dex errors) alongside
+        [Fe/H], it is the hit: source "Hypatia". Otherwise the survey chain
+        supplies Teff/logg (first match wins):
+        PASTEL > APOGEE DR17 > GALAH DR3 > RAVE DR6 > LAMOST DR11,
+        and the Hypatia [Fe/H] overrides the chain's.
 
-        [Fe/H] depends on ``feh_source``:
-          * "hypatia" (default), the Hypatia Catalog, a multi-study
-            high-resolution-spectroscopy compilation whose spread gives a
-            realistic σ; falls back to the survey-chain [Fe/H] on a Hypatia
-            miss.
-          * "survey", use the survey-chain [Fe/H] (legacy behaviour).
+        ``feh_source="survey"`` never queries Hypatia: the survey chain
+        supplies all three parameters.
         """
-        base = None
-        for query_fn, source_name in [
-            (self._query_pastel, "PASTEL"),
-            (self._query_apogee, "APOGEE_DR17"),
-            (self._query_galah, "GALAH_DR3"),
-            (self._query_rave, "RAVE_DR6"),
-            (self._query_lamost, "LAMOST_DR11"),
-        ]:
-            result = query_fn()
-            if result is not None:
-                result["source"] = source_name
-                base = result
-                logger.info("Spectroscopic params from %s", source_name)
-                break
-
+        hyp = None
         if self._feh_source == "hypatia":
             hyp = self._query_hypatia()
-            if hyp is not None:
-                if base is None:
-                    base = {"teff": None, "teff_err": None,
-                            "logg": None, "logg_err": None,
-                            "source": None}
-                base["feh"] = hyp["feh"]
-                base["feh_err"] = hyp["feh_err"]
-                base["feh_source"] = "Hypatia"
-                base["feh_n_meas"] = hyp["n_meas"]
-                base["feh_solarnorm"] = hyp["solarnorm"]
-                base["feh_statistic"] = hyp["statistic"]
-                base["feh_uncertainty"] = hyp["uncertainty"]
-                logger.info("[Fe/H] from Hypatia: %.3f ± %.3f (n=%d, %s)",
-                            hyp["feh"], hyp["feh_err"], hyp["n_meas"],
-                            hyp["matched_name"])
+
+        base = None
+        if hyp is not None:
+            star = self._query_hypatia_star()
+            if (star is not None and star["teff"] is not None
+                    and star["logg"] is not None):
+                base = {k: star[k] for k in
+                        ("teff", "teff_err", "logg", "logg_err")}
+                base["source"] = "Hypatia"
+                logger.info("Spectroscopic params from Hypatia")
+
+        if base is None:
+            for query_fn, source_name in [
+                (self._query_pastel, "PASTEL"),
+                (self._query_apogee, "APOGEE_DR17"),
+                (self._query_galah, "GALAH_DR3"),
+                (self._query_rave, "RAVE_DR6"),
+                (self._query_lamost, "LAMOST_DR11"),
+            ]:
+                result = query_fn()
+                if result is not None:
+                    result["source"] = source_name
+                    base = result
+                    logger.info("Spectroscopic params from %s", source_name)
+                    break
+
+        if hyp is not None:
+            if base is None:
+                base = {"teff": None, "teff_err": None,
+                        "logg": None, "logg_err": None,
+                        "source": None}
+            base["feh"] = hyp["feh"]
+            base["feh_err"] = hyp["feh_err"]
+            base["feh_source"] = "Hypatia"
+            base["feh_n_meas"] = hyp["n_meas"]
+            base["feh_solarnorm"] = hyp["solarnorm"]
+            base["feh_statistic"] = hyp["statistic"]
+            base["feh_uncertainty"] = hyp["uncertainty"]
+            logger.info("[Fe/H] from Hypatia: %.3f ± %.3f (n=%d, %s)",
+                        hyp["feh"], hyp["feh_err"], hyp["n_meas"],
+                        hyp["matched_name"])
 
         self._spectroscopic_params = base
 
-    def _query_hypatia(self) -> dict | None:
-        """Query the Hypatia Catalog for [Fe/H] using the configured options."""
-        from lachesis.librarian._hypatia import query_hypatia_feh
+    def _hypatia_names(self) -> list[str]:
         names = []
         tmass = self._ids.get("2MASS") if self._ids else None
         if tmass:
             names.append(f"2MASS J{tmass}")
+        return names
+
+    def _query_hypatia_star(self) -> dict | None:
+        """Query the Hypatia Catalog for Teff and logg."""
+        from lachesis.librarian._hypatia import query_hypatia_star
+        return query_hypatia_star(self._gaia_id, self._hypatia_names())
+
+    def _query_hypatia(self) -> dict | None:
+        """Query the Hypatia Catalog for [Fe/H] using the configured options."""
+        from lachesis.librarian._hypatia import query_hypatia_feh
         return query_hypatia_feh(
-            self._gaia_id, names,
+            self._gaia_id, self._hypatia_names(),
             statistic=self._hypatia_statistic,
             uncertainty=self._hypatia_uncertainty,
             solarnorm=self._hypatia_solarnorm,
@@ -1365,100 +1460,134 @@ class Librarian:
         )
 
     def _query_apogee(self) -> dict | None:
-        """Query APOGEE DR17 via VizieR (III/286).
+        """Query APOGEE DR17 via VizieR (III/286/catalog), crossmatched on the
+        Gaia DR3 source_id (the ``GaiaEDR3`` column).
 
-        Crossmatches via 2MASS ID. Rejects entries with ASPCAPFLAG != 0.
-        Uses [M/H] as proxy for [Fe/H] (close enough for priors).
-        """
-        tmass_id = self._ids.get("2MASS")
-        if tmass_id is None:
-            return None
-
-        try:
-            cat = _with_timeout(
-                Vizier.query_constraints,
-                catalog="III/286/allstars", **{"2MASS": str(tmass_id)},
-            )
-            if not cat or len(cat[0]) == 0:
-                return None
-
-            row = cat[0][0]
-
-            # Reject flagged entries
-            flag = _col(row, "ASPCAPFLAG")
-            if flag is not None and int(flag) != 0:
-                return None
-
-            teff = _col(row, "Teff")
-            teff_e = _col(row, "e_Teff")
-            logg = _col(row, "logg")
-            logg_e = _col(row, "e_logg")
-            mh = _col(row, "__M_H_")
-            mh_e = _col(row, "e__M_H_")
-
-            if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, mh)):
-                return None
-
-            return {
-                "teff": float(teff),
-                "teff_err": float(teff_e) if teff_e is not None else 100.0,
-                "logg": float(logg),
-                "logg_err": float(logg_e) if logg_e is not None else 0.2,
-                "feh": float(mh),
-                "feh_err": float(mh_e) if mh_e is not None else 0.1,
-            }
-        except Exception as e:
-            logger.warning("APOGEE DR17 query failed: %s", e)
-            return None
-
-    def _query_galah(self) -> dict | None:
-        """Query GALAH DR3 via VizieR (J/MNRAS/506/150).
-
-        Pre-matched to Gaia DR3 source_id. Rejects entries with quality flags.
+        III/286/allstars is not a VizieR table, and a ``2MASS=`` constraint
+        names no column, which VizieR silently ignores (unfiltered rows).
+        The error and quality columns are non-default and requested here;
+        ``SNR`` orders the several ASPCAP entries a star may have.
         """
         if self._gaia_id is None:
             return None
 
         try:
+            v = _cds.MirroredVizier(
+                columns=["*", "e_Teff", "e_logg", "[Fe/H]", "e_[Fe/H]",
+                         "f_[Fe/H]", "SNR"],
+                timeout=60,
+            )
+            v.ROW_LIMIT = 50
             cat = _with_timeout(
-                Vizier.query_constraints,
-                catalog="J/MNRAS/506/150/catalog",
-                Source=str(self._gaia_id),
+                v.query_constraints,
+                catalog="III/286/catalog", GaiaEDR3=str(self._gaia_id),
             )
             if not cat or len(cat[0]) == 0:
                 return None
 
-            row = cat[0][0]
+            tbl = cat[0]
+            if "SNR" in tbl.colnames:
+                tbl.sort("SNR")
+                tbl.reverse()
+            return self._parse_apogee(tbl[0])
+        except Exception as e:
+            logger.warning("APOGEE DR17 query failed: %s", e)
+            return None
 
-            # Quality flags: reject if flagged
-            flag_sp = _col(row, "flag_sp")
-            flag_fe_h = _col(row, "flag_fe_h")
-            if flag_sp is not None and int(flag_sp) != 0:
+    @staticmethod
+    def _parse_apogee(row) -> dict | None:
+        """Parse one APOGEE DR17 row (III/286/catalog).
+
+        Returns the direct [Fe/H], gated on ``f_[Fe/H] == 0``. AFlag is not a
+        gate: its ASPCAP info bits fire on otherwise good stars.
+        """
+        fe_flag = _col(row, "f_[Fe/H]")
+        if fe_flag is not None:
+            try:
+                if int(fe_flag) != 0:
+                    return None
+            except (TypeError, ValueError):
+                pass
+
+        teff = _col(row, "Teff")
+        teff_e = _col(row, "e_Teff")
+        logg = _col(row, "logg")
+        logg_e = _col(row, "e_logg")
+        feh = _col(row, "[Fe/H]")
+        feh_e = _col(row, "e_[Fe/H]")
+
+        if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
+            return None
+
+        return {
+            "teff": float(teff),
+            "teff_err": float(teff_e) if teff_e is not None else 100.0,
+            "logg": float(logg),
+            "logg_err": float(logg_e) if logg_e is not None else 0.2,
+            "feh": float(feh),
+            "feh_err": float(feh_e) if feh_e is not None else 0.1,
+        }
+
+    def _query_galah(self) -> dict | None:
+        """Query GALAH DR3 via VizieR (J/MNRAS/506/150/stars), crossmatched on
+        the Gaia DR3 source_id (the ``GaiaEDR3`` column).
+
+        The ``.../catalog`` subtable does not exist and ``Source=`` names no
+        column. The error and flag columns are non-default for this table and
+        must be requested explicitly.
+        """
+        if self._gaia_id is None:
+            return None
+
+        try:
+            v = _cds.MirroredVizier(
+                columns=["*", "e_Teff", "e_logg", "e_[Fe/H]", "Flagsp",
+                         "q_[Fe/H]"],
+                timeout=60,
+            )
+            v.ROW_LIMIT = 50
+            cat = _with_timeout(
+                v.query_constraints,
+                catalog="J/MNRAS/506/150/stars", GaiaEDR3=str(self._gaia_id),
+            )
+            if not cat or len(cat[0]) == 0:
                 return None
-            if flag_fe_h is not None and int(flag_fe_h) != 0:
-                return None
-
-            teff = _col(row, "Teff")
-            teff_e = _col(row, "e_Teff")
-            logg = _col(row, "logg")
-            logg_e = _col(row, "e_logg")
-            feh = _col(row, "fe_h")
-            feh_e = _col(row, "e_fe_h")
-
-            if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
-                return None
-
-            return {
-                "teff": float(teff),
-                "teff_err": float(teff_e) if teff_e is not None else 100.0,
-                "logg": float(logg),
-                "logg_err": float(logg_e) if logg_e is not None else 0.2,
-                "feh": float(feh),
-                "feh_err": float(feh_e) if feh_e is not None else 0.1,
-            }
+            return self._parse_galah(cat[0][0])
         except Exception as e:
             logger.warning("GALAH DR3 query failed: %s", e)
             return None
+
+    @staticmethod
+    def _parse_galah(row) -> dict | None:
+        """Parse one GALAH DR3 row (J/MNRAS/506/150/stars): reject a flagged
+        solution (``Flagsp != 0``) or [Fe/H] (``q_[Fe/H] != 0``)."""
+        for flag_col in ("Flagsp", "q_[Fe/H]"):
+            flag = _col(row, flag_col)
+            if flag is not None:
+                try:
+                    if int(flag) != 0:
+                        return None
+                except (TypeError, ValueError):
+                    pass
+
+        teff = _col(row, "Teff")
+        teff_e = _col(row, "e_Teff")
+        logg = _col(row, "logg")
+        logg_e = _col(row, "e_logg")
+        feh = _col(row, "[Fe/H]")
+        feh_e = _col(row, "e_[Fe/H]")
+
+        if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
+            return None
+
+        return {
+            "teff": float(teff),
+            "teff_err": float(teff_e) if teff_e is not None else 100.0,
+            "logg": float(logg),
+            "logg_err": float(logg_e) if logg_e is not None else 0.2,
+            "feh": float(feh),
+            "feh_err": float(feh_e) if feh_e is not None else 0.1,
+        }
 
     def _query_rave(self) -> dict | None:
         """Query RAVE DR6 for spectroscopic Teff, logg, [Fe/H]."""
@@ -1492,23 +1621,29 @@ class Librarian:
             return None
 
     def _query_lamost(self) -> dict | None:
-        """Query LAMOST DR9 stellar parameters via VizieR (V/162).
+        """Query LAMOST DR11 LRS AFGK parameters via VizieR (V/162/dr11sl).
 
         Crossmatches via positional cone search since LAMOST has no
-        pre-matched Gaia source_id. Requires SNR_g > 30.
+        pre-matched Gaia source_id. Requires SNR_g > 30. Asks for the
+        parameter table by name: a cone on all of V/162 answers with the
+        general LRS table (dr11l, no Teff/logg/[Fe/H]) first.
         """
         try:
             cats = _with_timeout(
                 Vizier.query_region,
-                self._coord, radius=self._search_radius, catalog="V/162",
+                self._coord, radius=self._search_radius, catalog=_LAMOST_TABLE,
             )
             if cats is None:
                 return None
-            if not cats or len(cats[0]) == 0:
+            try:
+                cat = cats[_LAMOST_TABLE]
+            except (TypeError, KeyError):
+                return None
+            if len(cat) == 0:
                 return None
 
-            cats[0].sort("_r")
-            row = cats[0][0]
+            cat.sort("_r")
+            row = cat[0]
 
             # SNR quality cut
             snrg = _col(row, "snrg")
@@ -1519,8 +1654,8 @@ class Librarian:
             teff_e = _col(row, "e_Teff")
             logg = _col(row, "logg")
             logg_e = _col(row, "e_logg")
-            feh = _col(row, "__Fe_H_")
-            feh_e = _col(row, "e__Fe_H_")
+            feh = _col(row, "[Fe/H]")
+            feh_e = _col(row, "e_[Fe/H]")
 
             if any(v is None for v in (teff, logg, feh)):
                 return None
@@ -1556,14 +1691,14 @@ class Librarian:
 
             teff = _col(row, "Teff")
             logg = _col(row, "logg")
-            feh = _col(row, "__Fe_H_")
+            feh = _col(row, "[Fe/H]")
 
             if any(v is None or not np.isfinite(float(v)) for v in (teff, logg, feh)):
                 return None
 
             teff_e = _col(row, "e_Teff")
             logg_e = _col(row, "e_logg")
-            feh_e = _col(row, "e__Fe_H_")
+            feh_e = _col(row, "e_[Fe/H]")
 
             return {
                 "teff": float(teff),

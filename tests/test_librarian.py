@@ -1,10 +1,13 @@
 """Tests for the Librarian, all network calls mocked."""
 
+import os
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import numpy as np
 import numpy.ma as ma
 import pytest
+import astropy.units as u
+from astropy.coordinates import SkyCoord
 from astropy.table import Table
 
 from lachesis.librarian import (
@@ -446,6 +449,7 @@ class TestGaiaParams:
 # ── ESA Gaia archive fallback ───────────────────────────────────
 
 from lachesis.librarian import _api as _lib_api
+from lachesis.librarian import _cds
 
 _ESA_SOURCE = {
     "source_id": 12345, "ra": 10.0, "dec": -20.0, "pmra": 5.0, "pmdec": -3.0,
@@ -818,8 +822,13 @@ class TestLibrarianIntegration:
         # TESS should not have been queried via MAST
         assert "TESS" not in lib.magnitudes
 
-    def test_no_gaia_id_graceful(self):
+    def test_gaia_unreachable_raises_not_empty_success(self):
+        # VizieR and ESA both down is not "no Gaia source here": it must
+        # raise, never finish with zero magnitudes as if it succeeded.
+        from lachesis.librarian import GaiaQueryError
+
         with (
+            pytest.raises(GaiaQueryError),
             patch("lachesis.librarian.Vizier.query_region", return_value=None),
             patch(
                 "lachesis.librarian.Vizier.query_constraints", return_value=None
@@ -831,62 +840,60 @@ class TestLibrarianIntegration:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, verbose=False)
-
-        assert lib.gaia_id is None
-        assert lib.parallax is None
-        assert len(lib.magnitudes) == 0
+            Librarian(0.0, 0.0, verbose=False)
 
 
 # ── Spectroscopic query tests ────────────────────────────────────
 
 
 def _make_apogee_row(
-    tmass="12345678+1234567",
+    gaia=12345,
     teff=4800.0,
     e_teff=50.0,
     logg=2.5,
     e_logg=0.05,
-    mh=-0.1,
-    e_mh=0.03,
-    flag=0,
+    feh=-0.1,
+    e_feh=0.03,
+    f_feh=0,
+    snr=100.0,
 ):
     return Table(
         {
-            "2MASS": [tmass],
+            "GaiaEDR3": [gaia],
             "Teff": [teff],
             "e_Teff": [e_teff],
             "logg": [logg],
             "e_logg": [e_logg],
-            "__M_H_": [mh],
-            "e__M_H_": [e_mh],
-            "ASPCAPFLAG": [flag],
+            "[Fe/H]": [feh],
+            "e_[Fe/H]": [e_feh],
+            "f_[Fe/H]": [f_feh],
+            "SNR": [snr],
         }
     )
 
 
 def _make_galah_row(
-    source=12345,
+    gaia=12345,
     teff=5800.0,
     e_teff=60.0,
     logg=4.3,
     e_logg=0.1,
     feh=-0.05,
     e_feh=0.05,
-    flag_sp=0,
-    flag_fe_h=0,
+    flagsp=0,
+    q_feh=0,
 ):
     return Table(
         {
-            "Source": [source],
+            "GaiaEDR3": [gaia],
             "Teff": [teff],
             "e_Teff": [e_teff],
             "logg": [logg],
             "e_logg": [e_logg],
-            "fe_h": [feh],
-            "e_fe_h": [e_feh],
-            "flag_sp": [flag_sp],
-            "flag_fe_h": [flag_fe_h],
+            "[Fe/H]": [feh],
+            "e_[Fe/H]": [e_feh],
+            "Flagsp": [flagsp],
+            "q_[Fe/H]": [q_feh],
         }
     )
 
@@ -929,8 +936,8 @@ def _make_lamost_row(
             "e_Teff": [e_teff],
             "logg": [logg],
             "e_logg": [e_logg],
-            "__Fe_H_": [feh],
-            "e__Fe_H_": [e_feh],
+            "[Fe/H]": [feh],
+            "e_[Fe/H]": [e_feh],
             "snrg": [snrg],
             "_r": [r],
         }
@@ -949,7 +956,7 @@ def _make_pastel_row(
     data = {
         "Teff": [teff],
         "logg": [logg],
-        "__Fe_H_": [feh],
+        "[Fe/H]": [feh],
         "_r": [r],
     }
     if e_teff is not None:
@@ -957,7 +964,7 @@ def _make_pastel_row(
     if e_logg is not None:
         data["e_logg"] = [e_logg]
     if e_feh is not None:
-        data["e__Fe_H_"] = [e_feh]
+        data["e_[Fe/H]"] = [e_feh]
     return Table(data)
 
 
@@ -1003,110 +1010,121 @@ def _make_spectroscopic_lib(
     return lib
 
 
+def _fake_mirrored(monkeypatch, tables):
+    """Replace MirroredVizier.query_constraints; record catalog, constraint and
+    the columns/row limit of the instance it was called on."""
+    from lachesis.librarian import _cds
+
+    seen = {}
+
+    def fake(self, catalog=None, **kw):
+        seen.update(catalog=catalog, constraint=kw,
+                    columns=list(self.columns), row_limit=self.ROW_LIMIT)
+        return tables.get(catalog)
+
+    monkeypatch.setattr(_cds.MirroredVizier, "query_constraints", fake)
+    return seen
+
+
 class TestQueryAPOGEE:
-    def test_apogee_success(self):
-        apogee = _make_apogee_row()
+    def test_apogee_queries_catalog_by_gaia_id(self, monkeypatch):
+        # Highest SNR wins when a star has several ASPCAP entries.
+        t = _make_apogee_row(teff=4000.0, snr=10.0)
+        t.add_row([12345, 4800.0, 50.0, 2.5, 0.05, -0.1, 0.03, 0, 100.0])
+        seen = _fake_mirrored(monkeypatch, {"III/286/catalog": [t]})
+        lib = _make_spectroscopic_lib()
+        lib._gaia_id = 12345
+        result = lib._query_apogee()
 
-        def qc(catalog=None, **kw):
-            if catalog == "I/355/gaiadr3":
-                return [_make_gaia_main_row()]
-            if catalog == "III/286/allstars":
-                return [apogee]
-            return None
-
-        lib = _make_spectroscopic_lib(vizier_qc_side_effect=qc, twomass_id="12345678+1234567")
-        # Reset and re-query to test APOGEE
-        lib._spectroscopic_params = None
-        with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
-            result = lib._query_apogee()
-
-        assert result is not None
+        assert seen["catalog"] == "III/286/catalog"
+        assert seen["constraint"] == {"GaiaEDR3": "12345"}
+        assert seen["row_limit"] == 50
+        for c in ("e_Teff", "e_logg", "[Fe/H]", "e_[Fe/H]", "f_[Fe/H]", "SNR"):
+            assert c in seen["columns"]
         assert result["teff"] == 4800.0
         assert result["logg"] == 2.5
         assert result["feh"] == -0.1
+        assert result["feh_err"] == 0.03
 
-    def test_apogee_flagged_rejected(self):
-        apogee = _make_apogee_row(flag=1)
+    def test_apogee_flagged_feh_rejected(self):
+        assert Librarian._parse_apogee(_make_apogee_row(f_feh=1)[0]) is None
 
-        def qc(catalog=None, **kw):
-            if catalog == "III/286/allstars":
-                return [apogee]
-            return None
+    def test_apogee_aflag_is_not_a_gate(self):
+        t = _make_apogee_row()
+        t["AFlag"] = [16452]
+        assert Librarian._parse_apogee(t[0])["feh"] == -0.1
 
-        lib = _make_spectroscopic_lib(vizier_qc_side_effect=qc, twomass_id="12345678+1234567")
-        with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
-            result = lib._query_apogee()
+    def test_apogee_default_errors(self):
+        t = _make_apogee_row()
+        t.remove_columns(["e_Teff", "e_logg", "e_[Fe/H]"])
+        out = Librarian._parse_apogee(t[0])
+        assert out["teff_err"] == 100.0
+        assert out["logg_err"] == 0.2
+        assert out["feh_err"] == 0.1
 
-        assert result is None
+    def test_apogee_votable_row(self):
+        # A row as astroquery parses it: columns carry the FIELD name.
+        from astropy.io.votable import from_table
+        from io import BytesIO
+        from astropy.io.votable import parse
 
-    def test_apogee_no_2mass_id(self):
+        vt = from_table(_make_apogee_row())
+        vt.resources[0].tables[0].fields[5].ID = "__Fe_H_"   # astropy's spelling
+        buf = BytesIO()
+        vt.to_xml(buf)
+        buf.seek(0)
+        row = parse(buf).get_first_table().to_table(use_names_over_ids=True)[0]
+        assert Librarian._parse_apogee(row)["feh"] == -0.1
+
+    def test_apogee_no_gaia_id(self):
         lib = _make_spectroscopic_lib()
-        result = lib._query_apogee()
-        assert result is None
+        lib._gaia_id = None
+        assert lib._query_apogee() is None
 
-    def test_apogee_query_failure(self):
-        lib = _make_spectroscopic_lib(twomass_id="12345678+1234567")
-        with patch(
-            "lachesis.librarian.Vizier.query_constraints",
-            side_effect=Exception("VizieR down"),
-        ):
-            result = lib._query_apogee()
-        assert result is None
+    def test_apogee_empty(self, monkeypatch):
+        _fake_mirrored(monkeypatch, {})
+        lib = _make_spectroscopic_lib()
+        lib._gaia_id = 12345
+        assert lib._query_apogee() is None
+
+    def test_apogee_query_failure(self, monkeypatch):
+        from lachesis.librarian import _cds
+
+        def boom(self, *a, **k):
+            raise Exception("VizieR down")
+
+        monkeypatch.setattr(_cds.MirroredVizier, "query_constraints", boom)
+        lib = _make_spectroscopic_lib()
+        lib._gaia_id = 12345
+        assert lib._query_apogee() is None
 
 
 class TestQueryGALAH:
-    def test_galah_success(self):
-        galah = _make_galah_row()
+    def test_galah_queries_stars_by_gaia_id(self, monkeypatch):
+        seen = _fake_mirrored(
+            monkeypatch, {"J/MNRAS/506/150/stars": [_make_galah_row()]})
+        lib = _make_spectroscopic_lib()
+        lib._gaia_id = 12345
+        result = lib._query_galah()
 
-        def qc(catalog=None, **kw):
-            if catalog == "I/355/gaiadr3":
-                return [_make_gaia_main_row()]
-            if catalog == "J/MNRAS/506/150/catalog":
-                return [galah]
-            return None
-
-        lib = _make_spectroscopic_lib(vizier_qc_side_effect=qc)
-        lib._spectroscopic_params = None
-        with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
-            result = lib._query_galah()
-
-        assert result is not None
+        assert seen["catalog"] == "J/MNRAS/506/150/stars"
+        assert seen["constraint"] == {"GaiaEDR3": "12345"}
+        for c in ("e_Teff", "e_logg", "e_[Fe/H]", "Flagsp", "q_[Fe/H]"):
+            assert c in seen["columns"]
         assert result["teff"] == 5800.0
         assert result["feh"] == -0.05
+        assert result["feh_err"] == 0.05
 
     def test_galah_sp_flag_rejected(self):
-        galah = _make_galah_row(flag_sp=1)
-
-        def qc(catalog=None, **kw):
-            if catalog == "J/MNRAS/506/150/catalog":
-                return [galah]
-            return None
-
-        lib = _make_spectroscopic_lib(vizier_qc_side_effect=qc)
-        with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
-            result = lib._query_galah()
-
-        assert result is None
+        assert Librarian._parse_galah(_make_galah_row(flagsp=1)[0]) is None
 
     def test_galah_feh_flag_rejected(self):
-        galah = _make_galah_row(flag_fe_h=1)
-
-        def qc(catalog=None, **kw):
-            if catalog == "J/MNRAS/506/150/catalog":
-                return [galah]
-            return None
-
-        lib = _make_spectroscopic_lib(vizier_qc_side_effect=qc)
-        with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
-            result = lib._query_galah()
-
-        assert result is None
+        assert Librarian._parse_galah(_make_galah_row(q_feh=1)[0]) is None
 
     def test_galah_no_gaia_id(self):
         lib = _make_spectroscopic_lib()
         lib._gaia_id = None
-        result = lib._query_galah()
-        assert result is None
+        assert lib._query_galah() is None
 
 
 class TestQueryRAVE:
@@ -1151,14 +1169,48 @@ class TestQueryRAVE:
         assert result is None
 
 
+class _TableList(dict):
+    """The parts of astroquery's TableList the librarian uses: int and key
+    indexing, in VizieR's table order."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return dict.__getitem__(self, key)
+
+
 class TestQueryLAMOST:
+    def test_lamost_reads_parameter_table(self):
+        # A cone on all of V/162 answers with the general LRS table (dr11l,
+        # no Teff/logg/[Fe/H]) first and dr11sl after it.
+        general = Table({"_r": [0.1], "snrg": [46.3], "ObsID": [1]})
+        params = Table({"_r": [0.1], "snrg": [46.34], "Teff": [5534.95],
+                        "logg": [4.695], "[Fe/H]": [0.088]})
+        asked = {}
+
+        def fake(coord, radius=None, catalog=None):
+            asked["catalog"] = catalog
+            if catalog == "V/162":
+                return _TableList({"V/162/dr11l": general,
+                                   "V/162/dr11sl": params})
+            return _TableList({catalog: params})
+
+        lib = _make_spectroscopic_lib()
+        with patch("lachesis.librarian.Vizier.query_region", side_effect=fake):
+            res = lib._query_lamost()
+        assert res is not None
+        assert asked["catalog"] == "V/162/dr11sl"
+        assert res["teff"] == pytest.approx(5534.95)
+        assert res["logg"] == pytest.approx(4.695)
+        assert res["feh"] == pytest.approx(0.088)
+
     def test_lamost_success(self):
         lamost = _make_lamost_row()
 
         lib = _make_spectroscopic_lib()
         with patch(
             "lachesis.librarian.Vizier.query_region",
-            return_value=[lamost],
+            return_value=_TableList({"V/162/dr11sl": lamost}),
         ):
             result = lib._query_lamost()
 
@@ -1172,7 +1224,7 @@ class TestQueryLAMOST:
         lib = _make_spectroscopic_lib()
         with patch(
             "lachesis.librarian.Vizier.query_region",
-            return_value=[lamost],
+            return_value=_TableList({"V/162/dr11sl": lamost}),
         ):
             result = lib._query_lamost()
 
@@ -1222,7 +1274,7 @@ class TestQueryPASTEL:
 
     def test_pastel_missing_param(self):
         """If a core param is None, return None."""
-        data = {"Teff": [5900.0], "__Fe_H_": [0.0], "_r": [0.3]}
+        data = {"Teff": [5900.0], "[Fe/H]": [0.0], "_r": [0.3]}
         # No logg column at all
         pastel = Table(data)
 
@@ -1245,9 +1297,9 @@ class TestSpectroscopicPriority:
         def qc(catalog=None, **kw):
             if catalog == "I/355/gaiadr3":
                 return [_make_gaia_main_row()]
-            if catalog == "III/286/allstars":
+            if catalog == "III/286/catalog":
                 return [apogee]
-            if catalog == "J/MNRAS/506/150/catalog":
+            if catalog == "J/MNRAS/506/150/stars":
                 return [galah]
             return None
 
@@ -1265,7 +1317,10 @@ class TestSpectroscopicPriority:
             # Need to inject 2MASS ID and re-run
             lib._ids["2MASS"] = "12345678+1234567"
             lib._spectroscopic_params = None
-            with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
+            with patch.object(
+                _cds.MirroredVizier, "query_constraints",
+                lambda self, catalog=None, **kw: qc(catalog, **kw),
+            ):
                 lib._query_spectroscopic_priors()
 
         assert lib.spectroscopic_params is not None
@@ -1278,9 +1333,9 @@ class TestSpectroscopicPriority:
         def qc(catalog=None, **kw):
             if catalog == "I/355/gaiadr3":
                 return [_make_gaia_main_row()]
-            if catalog == "III/286/allstars":
+            if catalog == "III/286/catalog":
                 return None  # no APOGEE
-            if catalog == "J/MNRAS/506/150/catalog":
+            if catalog == "J/MNRAS/506/150/stars":
                 return [galah]
             return None
 
@@ -1296,7 +1351,10 @@ class TestSpectroscopicPriority:
         ):
             lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
             lib._spectroscopic_params = None
-            with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
+            with patch.object(
+                _cds.MirroredVizier, "query_constraints",
+                lambda self, catalog=None, **kw: qc(catalog, **kw),
+            ):
                 lib._query_spectroscopic_priors()
 
         assert lib.spectroscopic_params is not None
@@ -1361,7 +1419,7 @@ class TestSpectroscopicPriority:
         def qc(catalog=None, **kw):
             if catalog == "I/355/gaiadr3":
                 return [_make_gaia_main_row()]
-            if catalog == "III/286/allstars":
+            if catalog == "III/286/catalog":
                 return [apogee]
             return None
 
@@ -1378,7 +1436,10 @@ class TestSpectroscopicPriority:
             lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
             lib._ids["2MASS"] = "12345678+1234567"
             lib._spectroscopic_params = None
-            with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
+            with patch.object(
+                _cds.MirroredVizier, "query_constraints",
+                lambda self, catalog=None, **kw: qc(catalog, **kw),
+            ):
                 lib._query_spectroscopic_priors()
 
         assert lib.spectroscopic_params is not None
@@ -1399,7 +1460,7 @@ class TestSpectroscopicPriority:
                 return [_make_flame_row()]
             if catalog == "I/352/gedr3dis":
                 return [_make_bj_row()]
-            if catalog == "J/MNRAS/506/150/catalog":
+            if catalog == "J/MNRAS/506/150/stars":
                 return [galah]
             return None
 
@@ -1432,9 +1493,9 @@ class TestSpectroscopicPriority:
         def qc(catalog=None, **kw):
             if catalog == "I/355/gaiadr3":
                 return [_make_gaia_main_row()]
-            if catalog == "III/286/allstars":
+            if catalog == "III/286/catalog":
                 raise Exception("APOGEE server down")
-            if catalog == "J/MNRAS/506/150/catalog":
+            if catalog == "J/MNRAS/506/150/stars":
                 raise Exception("GALAH server down")
             if catalog == "III/283/madera":
                 return [_make_rave_row()]
@@ -1460,3 +1521,210 @@ class TestSpectroscopicPriority:
         # Should have fallen through to RAVE
         assert lib.spectroscopic_params is not None
         assert lib.spectroscopic_params["source"] == "RAVE_DR6"
+
+
+@pytest.mark.skipif(
+    os.environ.get("LACHESIS_LIVE_TESTS", "0") in ("0", "", "false", "False"),
+    reason="hits the live VizieR archive; set LACHESIS_LIVE_TESTS=1 to run")
+def test_query_lamost_live():
+    """Per-star LAMOST DR11 (V/162/dr11sl cone), Gaia DR3 1898291470849457024:
+    Teff 5534.95, logg 4.695, [Fe/H] 0.088. The cone on all of V/162 parsed the
+    general table and never returned a prior."""
+    lib = _make_spectroscopic_lib()
+    lib._coord = SkyCoord(331.712489, 30.364975, unit="deg")
+    lib._search_radius = 3 * u.arcsec
+    res = lib._query_lamost()
+    assert res is not None
+    assert res["teff"] == pytest.approx(5534.95, abs=0.1)
+    assert res["feh"] == pytest.approx(0.088, abs=1e-3)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LACHESIS_LIVE_TESTS", "0") in ("0", "", "false", "False"),
+    reason="hits the live VizieR archive; set LACHESIS_LIVE_TESTS=1 to run")
+@pytest.mark.parametrize("gaia_id,method", [
+    (2851858288640, "_query_apogee"), (36734515982599808, "_query_galah")])
+def test_query_survey_live(gaia_id, method):
+    """Per-star APOGEE DR17 (III/286/catalog) and GALAH DR3
+    (J/MNRAS/506/150/stars), filtered on GaiaEDR3."""
+    lib = _make_spectroscopic_lib()
+    lib._gaia_id = gaia_id
+    res = getattr(lib, method)()
+    assert res is not None
+    assert 3000 < res["teff"] < 8000 and res["logg"] is not None
+    assert res["feh"] is not None and res["feh_err"] is not None
+
+
+# ── Hypatia as the first link of the spectroscopic chain ─────────────────────
+_HYP_FEH = {"feh": -0.02, "feh_err": 0.10, "n_meas": 5, "source": "Hypatia",
+            "solarnorm": "asplund09", "statistic": "median",
+            "uncertainty": "std", "matched_name": "Gaia DR3 12345"}
+_HYP_STAR = {"teff": 6075.0, "teff_err": 150.0, "logg": 4.37,
+             "logg_err": 0.3, "matched_name": "Gaia DR3 12345"}
+
+
+class _ChainRig:
+    """A Librarian whose Hypatia and survey links are counted fakes."""
+
+    def __init__(self, feh=_HYP_FEH, star=_HYP_STAR, feh_source="hypatia"):
+        self.calls = []
+        lib = _make_spectroscopic_lib()
+        lib._feh_source = feh_source
+        lib._ids["2MASS"] = "12345678+1234567"
+
+        def rec(name, ret):
+            def fn(*a, **k):
+                self.calls.append(name)
+                return dict(ret) if isinstance(ret, dict) else ret
+            return fn
+
+        lib._query_hypatia = rec("hyp_feh", feh)
+        lib._query_hypatia_star = rec("hyp_star", star)
+        lib._query_pastel = rec("pastel", {
+            "teff": 5900.0, "teff_err": 150.0, "logg": 4.4, "logg_err": 0.3,
+            "feh": 0.0, "feh_err": 0.15})
+        for n in ("apogee", "galah", "rave", "lamost"):
+            setattr(lib, f"_query_{n}", rec(n, None))
+        self.lib = lib
+
+    def run(self):
+        self.lib._query_spectroscopic_priors()
+        return self.lib._spectroscopic_params
+
+
+class TestHypatiaFirst:
+    def test_found_with_teff_logg_wins(self):
+        rig = _ChainRig()
+        sp = rig.run()
+        assert sp["source"] == "Hypatia"
+        assert sp["teff"] == 6075.0 and sp["teff_err"] == 150.0
+        assert sp["logg"] == 4.37 and sp["logg_err"] == 0.3
+        assert sp["feh"] == -0.02 and sp["feh_err"] == 0.10
+        assert sp["feh_source"] == "Hypatia" and sp["feh_n_meas"] == 5
+        assert rig.calls == ["hyp_feh", "hyp_star"]  # no later link called
+
+    def test_found_without_teff_logg_continues_chain(self):
+        star = {"teff": None, "teff_err": None, "logg": 4.37,
+                "logg_err": 0.3, "matched_name": "x"}
+        rig = _ChainRig(star=star)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["teff"] == 5900.0
+        assert sp["feh"] == -0.02 and sp["feh_source"] == "Hypatia"
+        assert rig.calls.count("hyp_feh") == 1 and "pastel" in rig.calls
+
+    def test_star_not_found_continues_chain(self):
+        rig = _ChainRig(star=None)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL"
+        assert sp["feh"] == -0.02 and sp["feh_source"] == "Hypatia"
+
+    def test_not_found_at_all_is_the_survey_chain(self):
+        rig = _ChainRig(feh=None, star=None)
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["feh"] == 0.0
+        assert "feh_source" not in sp
+        assert "hyp_star" not in rig.calls
+
+    def test_survey_mode_never_queries_hypatia(self):
+        rig = _ChainRig(feh_source="survey")
+        sp = rig.run()
+        assert sp["source"] == "PASTEL" and sp["feh"] == 0.0
+        assert "hyp_feh" not in rig.calls and "hyp_star" not in rig.calls
+
+    def test_one_composition_request_per_star(self, monkeypatch):
+        from lachesis.librarian import _hypatia
+
+        n = {"comp": 0}
+
+        def fake_feh(*a, **k):
+            n["comp"] += 1
+            return dict(_HYP_FEH)
+
+        monkeypatch.setattr(_hypatia, "query_hypatia_feh", fake_feh)
+        monkeypatch.setattr(_hypatia, "query_hypatia_star",
+                            lambda *a, **k: None)
+        lib = _make_spectroscopic_lib()
+        n["comp"] = 0  # construction already ran the chain once
+        lib._query_pastel = lambda: None
+        for nme in ("apogee", "galah", "rave", "lamost"):
+            setattr(lib, f"_query_{nme}", lambda: None)
+        lib._query_spectroscopic_priors()
+        assert n["comp"] == 1
+        assert lib._spectroscopic_params["feh"] == -0.02
+
+
+class _Resp:
+    def __init__(self, payload, status=200):
+        self._p, self.status_code = payload, status
+
+    def json(self):
+        return self._p
+
+
+class TestQueryHypatiaStar:
+    def test_found(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        seen = []
+
+        def fake_get(url, params=None, timeout=None):
+            seen.append((url, params))
+            return _Resp([{"status": "found", "teff": 6075.0, "logg": 4.37}])
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        out = query_hypatia_star(1779546757669063552, ["2MASS J1"])
+        assert seen == [("https://hypatiacatalog.com/hypatia/api/v2/star/",
+                         {"name": "Gaia DR3 1779546757669063552"})]
+        assert out["teff"] == 6075.0 and out["teff_err"] == 150.0
+        assert out["logg"] == 4.37 and out["logg_err"] == 0.3
+
+    def test_not_found_tries_next_name_then_none(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        names = []
+
+        def fake_get(url, params=None, timeout=None):
+            names.append(params["name"])
+            return _Resp([{"status": "not-found", "teff": None, "logg": None}])
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        assert query_hypatia_star(6031016407317733376, ["2MASS J2"]) is None
+        assert names == ["Gaia DR3 6031016407317733376", "2MASS J2"]
+
+    def test_null_values_and_errors(self, monkeypatch):
+        import requests
+        from lachesis.librarian._hypatia import query_hypatia_star
+
+        monkeypatch.setattr(requests, "get", lambda *a, **k: _Resp(
+            [{"status": "found", "teff": 5000.0, "logg": None}]))
+        out = query_hypatia_star(1)
+        assert out["teff"] == 5000.0 and out["logg"] is None
+        assert out["logg_err"] is None
+
+        def boom(*a, **k):
+            raise requests.ConnectionError("down")
+
+        monkeypatch.setattr(requests, "get", boom)
+        assert query_hypatia_star(1) is None
+
+
+@pytest.mark.skipif(
+    os.environ.get("LACHESIS_LIVE_TESTS", "0") in ("0", "", "false", "False"),
+    reason="hits the live Hypatia API; set LACHESIS_LIVE_TESTS=1 to run")
+def test_hypatia_first_live_hd209458():
+    """HD 209458 / Gaia DR3 1779546757669063552: Teff 6075, logg 4.37."""
+    from lachesis.librarian._hypatia import query_hypatia_star
+
+    out = query_hypatia_star(1779546757669063552)
+    assert out is not None
+    assert out["teff"] == pytest.approx(6075.0)
+    assert out["logg"] == pytest.approx(4.37)
+    assert query_hypatia_star(6031016407317733376) is None
+    lib = _make_spectroscopic_lib()
+    lib._gaia_id = 1779546757669063552
+    lib._ids = {}
+    lib._query_spectroscopic_priors()
+    sp = lib._spectroscopic_params
+    assert sp["source"] == "Hypatia" and sp["feh_source"] == "Hypatia"
