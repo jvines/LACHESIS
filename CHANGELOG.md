@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.0.13] - 2026-11-27
+
+### Changed
+- **Hypatia is the first spectroscopic prior.** With `feh_source="hypatia"`
+  (the default) Hypatia is queried once per star for Teff, logg and [Fe/H],
+  with PASTEL's default errors (150 K, 0.3 dex). If Teff or logg is missing,
+  the survey chain (PASTEL > APOGEE > GALAH > RAVE > LAMOST) supplies them and
+  the Hypatia [Fe/H] still overrides. `feh_source="survey"` never queries it.
+
+### Fixed
+- **APOGEE and GALAH priors were never used.** Both queried VizieR tables that
+  do not exist, with constraints on columns that do not exist. They now read
+  III/286/catalog and J/MNRAS/506/150/stars matched on the Gaia DR3 ID, with
+  the surveys' quality flags as gates.
+- **LAMOST and PASTEL [Fe/H] were always dropped.** LAMOST answered from the
+  DR11 table without stellar parameters, and both parsers looked for the wrong
+  column name. LAMOST now reads V/162/dr11sl and both read `[Fe/H]`.
+- **A dead ESA Gaia archive no longer costs minutes per star.** The host is on
+  the circuit breaker: a timeout or connection error trips it and skips the
+  async retry, and the crossmatch falls back to XMatch at once. An HTTP error
+  (e.g. a full ESA queue) is not treated as an unreachable host, and an empty
+  mirror Gaia cone is confirmed with ESA. An unreachable Gaia now raises
+  `GaiaQueryError` instead of returning a star with no bands.
+
 ## [1.0.12] - 2026-11-13
 
 ### Fixed
