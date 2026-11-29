@@ -102,6 +102,50 @@ def _grid_min_logg(grid) -> float | None:
     return float(lg.min()) if lg.size else None
 
 
+def _grid_mass_range(grid) -> tuple[float, float] | None:
+    """(min, max) finite initial mass in a loaded grid cube, after the
+    out-of-grid masks, or None if the grid has no initial_mass column."""
+    cols = list(grid.columns)
+    if "initial_mass" not in cols:
+        return None
+    m = grid._data[..., cols.index("initial_mass")]
+    m = m[np.isfinite(m)]
+    return (float(m.min()), float(m.max())) if m.size else None
+
+
+def _mass_edge_fraction(mi, lo: float, hi: float) -> float:
+    """Fraction of initial-mass posterior samples within max(0.03 Msun, 5%)
+    of either end of the grid's mass range [lo, hi]."""
+    mi = np.asarray(mi, float)
+    tol_lo = max(0.03, 0.05 * lo)
+    tol_hi = max(0.03, 0.05 * hi)
+    return float(np.mean((mi <= lo + tol_lo) | (mi >= hi - tol_hi)))
+
+
+def _mass_rail_split(results, grid_objects, threshold=0.5):
+    """Split per-grid fit results into (kept, railed) on the initial-mass
+    edge test: a grid is railed when at least ``threshold`` of its posterior
+    initial-mass samples sit within tolerance of an end of the grid's mass
+    range (:func:`_mass_edge_fraction`). ``railed`` holds
+    ``(name, fraction, m_lo, m_hi)``. Grids with no mass column or no
+    initial-mass posterior are kept."""
+    kept, railed = {}, []
+    for name, res in results.items():
+        rng_m = _grid_mass_range(grid_objects[name])
+        mi = np.asarray(
+            (res.get("derived") or {}).get("initial_mass", []), float)
+        mi = mi[np.isfinite(mi)]
+        if rng_m is None or mi.size == 0:
+            kept[name] = res
+            continue
+        frac = _mass_edge_fraction(mi, *rng_m)
+        if frac >= threshold:
+            railed.append((name, frac, *rng_m))
+        else:
+            kept[name] = res
+    return kept, railed
+
+
 _GRID_REGISTRY = {
     "mist": ("lachesis.grid.mist", "MISTModelGrid", "mist_v2.5_vvcrit0.4.h5"),
     "parsec": ("lachesis.grid.parsec", "PARSECModelGrid", "parsec_v1.25.h5"),
@@ -1131,6 +1175,42 @@ class Fitter:
                             RuntimeWarning,
                         )
                 results = rail_kept
+                self._grids = [n for n in self._grids if n in results]
+                if self._bma and len(results) < 2:
+                    self._bma = False
+
+        # A-posteriori mass-edge drop, the same test on initial mass. A star
+        # below a grid's lowest track (HD 216899, ~0.53 Msun, on YaPSI whose
+        # tracks start at 0.60 Msun) piles the posterior against the mass
+        # floor, where the likelihood is the jagged masked edge of the cube.
+        # That ln Z is neither meaningful nor reproducible (seed-to-seed SD of
+        # 1-7 nats against a quoted 0.09), so the grid leaves the BMA.
+        if len(results) > 1:
+            m_kept, m_railed = _mass_rail_split(results, self._grid_objects)
+            if m_railed and not m_kept:
+                warnings.warn(
+                    f"The initial-mass posterior railed against the grid mass "
+                    f"range on ALL {len(m_railed)} grid(s) for "
+                    f"{self._star.starname}: "
+                    + ", ".join(f"{n} ({f:.0%})" for n, f, _lo, _hi in m_railed)
+                    + ". No grid was dropped; the star lies outside every "
+                    "grid's mass range.",
+                    RuntimeWarning,
+                )
+            if m_railed and m_kept:
+                for name, frac, lo, hi in m_railed:
+                    self.dropped_grids.append(
+                        (name, "initial-mass posterior railed against grid "
+                               "mass range"))
+                    if self._verbose:
+                        warnings.warn(
+                            f"Grid '{name}' initial-mass posterior railed "
+                            f"against its mass range for "
+                            f"{self._star.starname} ({frac:.0%} of samples at "
+                            f"[{lo:.3f}, {hi:.3f}] Msun); excluded from BMA.",
+                            RuntimeWarning,
+                        )
+                results = m_kept
                 self._grids = [n for n in self._grids if n in results]
                 if self._bma and len(results) < 2:
                     self._bma = False
