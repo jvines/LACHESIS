@@ -889,7 +889,6 @@ class Fitter:
                 uncertainties=self._star.uncertainties,
                 nlive=setup["nlive"],
                 dlogz=setup["dlogz"],
-                nruns=setup["nruns"],
                 seed=self._grid_seed(name),
                 **self._dynesty_kwargs(setup),
                 **self._pool_kwargs(pool, threads),
@@ -960,7 +959,6 @@ class Fitter:
             uncertainties=self._star.uncertainties,
             nlive=setup["nlive"],
             dlogz=setup["dlogz"],
-            nruns=setup["nruns"],
             seed=self._grid_seed(name),
             **self._dynesty_kwargs(setup),
             **self._pool_kwargs(pool, threads),
@@ -1242,11 +1240,10 @@ class Fitter:
     def _parse_setup(setup: list) -> dict:
         """Parse ARIADNE-format setup list into dict.
 
-        ``['dynesty', nlive, dlogz, bound, sample, threads, dynamic, walks,
-        nruns]`` (the MOIRAI grammar). Unset slots or ``None`` take the
-        defaults: nlive=2000, dlogz=0.01, walks = dynesty's own, nruns=4.
+        ``['dynesty', nlive, dlogz, bound, sample, threads, dynamic, walks]``
+        (the MOIRAI grammar). Unset slots or ``None`` take the defaults.
         """
-        from lachesis.sampler import DEFAULT_DLOGZ, DEFAULT_NLIVE, DEFAULT_NRUNS
+        from lachesis.sampler import DEFAULT_DLOGZ, DEFAULT_NLIVE
         defaults = {
             "engine": "dynesty",
             "nlive": DEFAULT_NLIVE,
@@ -1256,13 +1253,13 @@ class Fitter:
             "threads": 1,
             "dynamic": False,
             "walks": None,
-            "nruns": DEFAULT_NRUNS,
         }
         keys = list(defaults.keys())
+        if len(setup) > len(keys):
+            raise InputError(
+                f"setup takes at most {len(keys)} elements {keys}, "
+                f"got {len(setup)}")
         for i, val in enumerate(setup):
             if i < len(keys) and val is not None:
                 defaults[keys[i]] = val
-        defaults["nruns"] = int(defaults["nruns"])
-        if defaults["nruns"] < 1:
-            raise InputError(f"nruns must be >= 1, got {defaults['nruns']}")
         return defaults

@@ -8,7 +8,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--stars"); ap.add_argument("--star"); ap.add_argument("--seed", type=int)
 ap.add_argument("--mode", choices=["before", "after"]); ap.add_argument("--out")
 ap.add_argument("--grids", default="mist,parsec,dartmouth,basti,yapsi")
-ap.add_argument("--nlive", type=int, default=None); ap.add_argument("--nruns", type=int, default=None)
+ap.add_argument("--nlive", type=int, default=None); ap.add_argument("--walks", type=int, default=None)
 ap.add_argument("--jobs", type=int, default=5)
 a = ap.parse_args()
 star = pickle.load(open(a.stars, "rb"))[a.star]
@@ -19,9 +19,7 @@ f.verbose = False
 f.bma = True
 setup = ["dynesty"]
 if a.nlive is not None:
-    setup = ["dynesty", a.nlive, 0.01, "multi", "rwalk", 1, False]
-    if a.nruns is not None:
-        setup += [None, a.nruns]
+    setup = ["dynesty", a.nlive, 0.01, "multi", "rwalk", 1, False, a.walks]
 f.setup = setup
 if a.mode == "after":
     f.seed = a.seed

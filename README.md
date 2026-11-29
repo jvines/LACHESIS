@@ -197,10 +197,9 @@ There are several configuration parameters we have to set up, the first one is
 the output folder where we want **LACHESIS** to output the fitting files and
 results, next we have to select the fitting engine (only dynesty is supported),
 number of live points to use, evidence tolerance threshold, bounding method,
-sampling method, threads, dynamic nested sampler, rwalk steps (`None` for
-dynesty's default) and the number of independent runs per grid (ln Z is their
-mean; 4 by default, with 2000 live points). After selecting all of
-those, we need to select the grids we want to use and finally, we feed them all
+sampling method, threads, dynamic nested sampler and rwalk steps (`None`
+for the default, which scales with the dimension). Each grid is one dynesty
+run, and its ln Z and error are that run's. After selecting all of those, we need to select the grids we want to use and finally, we feed them all
 to the fitter:
 
 ```python
@@ -214,9 +213,8 @@ sample = 'rwalk'
 threads = 4
 dynamic = False
 walks = None
-nruns = 4
 
-setup = [engine, nlive, dlogz, bound, sample, threads, dynamic, walks, nruns]
+setup = [engine, nlive, dlogz, bound, sample, threads, dynamic, walks]
 
 # Feel free to comment out any unneeded/unwanted grids
 grids = [
