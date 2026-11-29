@@ -20,6 +20,7 @@ from lachesis.likelihood import (
     marginal_band_loglike,
     sample_jitter_conditional,
 )
+from lachesis.error import InputError
 from lachesis.prior import IsochronePrior
 
 JR = (1e-3, 0.5)
@@ -214,8 +215,7 @@ def test_njit_kernel_matches_python_path_with_marginal_jitter(mist_phot):
 def test_fit_appends_jitter_draws_and_records_provenance(mist_phot):
     interp, bc, observed, unc, bands = mist_phot
     f = _fitter(interp, bc)
-    res = f.fit(observed, unc, nlive=60, dlogz=1.0, verbose=False,
-                nruns=3, seed=7)
+    res = f.fit(observed, unc, nlive=60, dlogz=1.0, verbose=False, seed=7)
     names = res["param_names"]
     assert names[-len(bands):] == [f"{b}_noise" for b in bands]
     assert "A_noise" not in f.prior.param_names
@@ -225,16 +225,16 @@ def test_fit_appends_jitter_draws_and_records_provenance(mist_phot):
     assert np.all((jit >= JR[0]) & (jit <= JR[1]))
     # the 0.05-mag outlier band needs a jitter; the 1-mmag exact one does not
     assert np.median(jit[:, 3]) > 0.02
-    # ln Z is the mean of the runs; the error the honest standard error
-    rl, re = np.array(res["run_logz"]), np.array(res["run_logzerr"])
-    assert rl.shape == (3,)
-    assert np.isclose(res["logz"], rl.mean())
-    assert np.isclose(res["logzerr"], max(rl.std(ddof=1) / np.sqrt(3),
-                                          np.sqrt(np.mean(re ** 2) / 3)))
+    # ln Z and its error are the single run's
+    dr = res["dynesty_results"]
+    assert res["logz"] == float(dr.logz[-1])
+    assert res["logzerr"] == float(dr.logzerr[-1])
+    assert "run_logz" not in res and "run_logzerr" not in res
     prov = res["provenance"]
     assert prov["lachesis_commit"]
     assert prov["sampler"]["nlive"] == 60
-    assert prov["sampler"]["nruns"] == 3
+    assert "nruns" not in prov["sampler"]
+    assert "run_logz" not in prov["sampler"]
     assert prov["sampler"]["seed"] == 7
     assert prov["jitter"]["treatment"] == "marginalised"
     assert prov["jitter"]["quadrature_nodes"] == 32
@@ -243,10 +243,10 @@ def test_fit_appends_jitter_draws_and_records_provenance(mist_phot):
 def test_same_seed_same_evidence(mist_phot):
     interp, bc, observed, unc, bands = mist_phot
     a = _fitter(interp, bc).fit(observed, unc, nlive=40, dlogz=2.0,
-                                verbose=False, nruns=2, seed=11)
+                                verbose=False, seed=11)
     b = _fitter(interp, bc).fit(observed, unc, nlive=40, dlogz=2.0,
-                                verbose=False, nruns=2, seed=11)
-    assert a["run_logz"] == b["run_logz"]
+                                verbose=False, seed=11)
+    assert a["logz"] == b["logz"]
     assert np.array_equal(a["samples"], b["samples"])
 
 
@@ -255,9 +255,9 @@ def test_marginal_and_sampled_jitter_agree_on_the_evidence(mist_phot):
     the (sampled) runs' scatter."""
     interp, bc, observed, unc, bands = mist_phot
     m = _fitter(interp, bc, True).fit(observed, unc, nlive=200, dlogz=0.1,
-                                      verbose=False, nruns=2, seed=1)
+                                      verbose=False, seed=1)
     s = _fitter(interp, bc, False).fit(observed, unc, nlive=200, dlogz=0.1,
-                                       verbose=False, nruns=2, seed=1)
+                                       verbose=False, seed=1)
     assert abs(m["logz"] - s["logz"]) < 3 * math.hypot(m["logzerr"],
                                                        s["logzerr"]) + 0.3
 
@@ -265,10 +265,34 @@ def test_marginal_and_sampled_jitter_agree_on_the_evidence(mist_phot):
 def test_setup_grammar_defaults():
     from lachesis.fitter import Fitter
     d = Fitter._parse_setup(["dynesty"])
-    assert (d["nlive"], d["dlogz"], d["nruns"], d["walks"]) == (2000, 0.01, 4, None)
+    assert (d["nlive"], d["dlogz"], d["walks"]) == (2000, 0.01, None)
+    assert "nruns" not in d
     d = Fitter._parse_setup(["dynesty", 500, 0.5, "multi", "rwalk", 1, False,
+                             60])
+    assert (d["nlive"], d["walks"]) == (500, 60)
+    with pytest.raises(InputError, match="at most 8"):
+        Fitter._parse_setup(["dynesty", 500, 0.5, "multi", "rwalk", 1, False,
                              None, 1])
-    assert (d["nlive"], d["nruns"], d["walks"]) == (500, 1, None)
+
+
+def test_default_walks_and_facc():
+    from lachesis.sampler import DEFAULT_FACC, default_walks
+    assert DEFAULT_FACC == 0.25
+    assert default_walks(4) == 50 and default_walks(5) == 50
+    assert default_walks(8) == 80
+
+
+def test_fit_runs_with_the_default_walks_and_facc(mist_phot):
+    interp, bc, observed, unc, bands = mist_phot
+    f = _fitter(interp, bc)
+    res = f.fit(observed, unc, nlive=40, dlogz=2.0, verbose=False, seed=3)
+    s = res["provenance"]["sampler"]
+    assert s["sample"] == "rwalk"
+    assert s["walks"] == max(50, 10 * f.prior.ndim) and s["facc"] == 0.25
+    res = f.fit(observed, unc, nlive=40, dlogz=2.0, verbose=False, seed=3,
+                walks=30, facc=0.5)
+    s = res["provenance"]["sampler"]
+    assert (s["walks"], s["facc"]) == (30, 0.5)
 
 
 def test_nc_carries_the_provenance(tmp_path):

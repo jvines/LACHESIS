@@ -20,14 +20,25 @@ from lachesis.likelihood import (
 from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
 
-# Defaults (benchmarked in MOIRAI 2026-11 on a K dwarf, a K giant and an M
-# dwarf, 16 seeds each): nlive=2000 x 4 independent runs gives a fit-to-fit
-# ln Z SD <= 0.16 with the quoted error matching that scatter. A single run's
-# logzerr assumes perfect constrained-prior sampling and undercounts the
-# run-to-run scatter of a peaked likelihood by 1.5-3.5x.
+# ln Z and its error come from ONE dynesty run. Its logzerr (the volume-
+# shrinkage error, which jitter_run/resample_run reproduce) is exact for
+# independent constrained-prior draws; the excess seed-to-seed scatter seen
+# before was rwalk proposals that had not decorrelated in the curved
+# age-EEP-[Fe/H] posterior, not a wrong error formula. Longer, bolder walks fix
+# it: 10 steps per dimension (floor 50) at a target acceptance of 0.25 instead
+# of dynesty's 0.5 (larger steps). On HD 209458 and HD 216899, nlive 2000, 12
+# seeds per grid, the seed SD over the quoted error is 0.82-1.16 on every
+# grid (pooled rms z 1.00) at ~1.2M calls per fit, half the cost of the
+# previous four runs; tests/benchmarks/evidence_reproducibility.json.
 DEFAULT_NLIVE = 2000
 DEFAULT_DLOGZ = 0.01
-DEFAULT_NRUNS = 4
+DEFAULT_FACC = 0.25
+
+
+def default_walks(ndim: int) -> int:
+    """rwalk steps per proposal for an ``ndim``-dimensional fit:
+    ``max(50, 10 * ndim)``."""
+    return max(50, 10 * int(ndim))
 
 
 class IsochroneFitter:
@@ -84,16 +95,13 @@ class IsochroneFitter:
         nlive: int = DEFAULT_NLIVE,
         dlogz: float = DEFAULT_DLOGZ,
         verbose: bool = True,
-        nruns: int = DEFAULT_NRUNS,
         seed: int | None = None,
         **dynesty_kwargs,
     ) -> dict:
-        """Run nested sampling.
-
-        ``nruns`` independent runs (each with its own random stream spawned
-        from ``seed``): ln Z is their mean and its error
-        ``max(SD/sqrt(nruns), sqrt(mean(run_err^2)/nruns))``, the posterior the
-        merged run. ``nruns=1`` restores a single run.
+        """Run nested sampling: one dynesty run, whose ln Z and logzerr are
+        returned. rwalk defaults to :func:`default_walks` steps at target
+        acceptance :data:`DEFAULT_FACC`; ``walks``/``facc`` in
+        ``dynesty_kwargs`` override them. ``seed`` makes the run reproducible.
         """
         import dynesty
         from dynesty.utils import resample_equal
@@ -114,9 +122,6 @@ class IsochroneFitter:
         prior.set_jitter_bands(_phot_bands)
         param_names = prior.param_names
         ext_kdes = self._external_kdes
-        nruns = int(nruns)
-        if nruns < 1:
-            raise ValueError(f"nruns must be >= 1, got {nruns}")
         # Jitter integrated out of the likelihood (quadrature) when the prior
         # says so and there is photometry to carry it.
         jitter_quad = (jitter_quadrature(*prior.jitter_range)
@@ -243,11 +248,17 @@ class IsochroneFitter:
             return lnl + lnp_eep + lnp_ext
 
         dynesty_kwargs.setdefault("sample", "rwalk")
+        if dynesty_kwargs["sample"] == "rwalk":
+            if dynesty_kwargs.get("walks") is None:
+                dynesty_kwargs["walks"] = default_walks(prior.ndim)
+            if dynesty_kwargs.get("facc") is None:
+                dynesty_kwargs["facc"] = DEFAULT_FACC
 
         dynesty_kwargs.pop("rstate", None)
-        streams = np.random.SeedSequence(seed).spawn(nruns + 1)
+        # One stream for the run, one for the posterior draws.
+        streams = np.random.SeedSequence(seed).spawn(2)
 
-        def _run(bound: str | None, k: int):
+        def _run(bound: str | None):
             kw = dict(dynesty_kwargs)
             if bound is not None:
                 kw["bound"] = bound
@@ -256,7 +267,7 @@ class IsochroneFitter:
                 prior.prior_transform,
                 ndim=prior.ndim,
                 nlive=nlive,
-                rstate=np.random.default_rng(streams[k]),
+                rstate=np.random.default_rng(streams[0]),
                 **kw,
             )
             s.run_nested(dlogz=dlogz, print_progress=verbose)
@@ -271,31 +282,19 @@ class IsochroneFitter:
         # IndexError("Out of bounds on buffer access ...") from deep inside
         # scipy.cluster._vq. Workaround: retry with bound='single', which
         # uses a single ellipsoid and never calls kmeans2.
-        def _one(k):
-            try:
-                sampler = _run(None, k)
-            except IndexError as e:
-                if "Out of bounds on buffer access" not in str(e):
-                    raise
-                sampler = _run("single", k)
-            return sampler.results
-
-        runs = [_one(k) for k in range(nruns)]
-        run_logz = np.array([float(r.logz[-1]) for r in runs])
-        run_err = np.array([float(r.logzerr[-1]) for r in runs])
-        if nruns == 1:
-            results = runs[0]
-            logz, logzerr = float(run_logz[0]), float(run_err[0])
-        else:
-            from dynesty.utils import merge_runs
-            results = merge_runs(runs)
-            logz = float(run_logz.mean())
-            logzerr = float(max(run_logz.std(ddof=1) / np.sqrt(nruns),
-                                np.sqrt(np.mean(run_err ** 2) / nruns)))
+        try:
+            sampler = _run(None)
+        except IndexError as e:
+            if "Out of bounds on buffer access" not in str(e):
+                raise
+            sampler = _run("single")
+        results = sampler.results
+        logz = float(results.logz[-1])
+        logzerr = float(results.logzerr[-1])
 
         weights = np.exp(results.logwt - results.logz[-1])
         weights /= weights.sum()
-        post_rng = np.random.default_rng(streams[nruns])
+        post_rng = np.random.default_rng(streams[1])
         samples = resample_equal(results.samples, weights, rstate=post_rng)
 
         derived = self._compute_derived(samples)
@@ -316,11 +315,10 @@ class IsochroneFitter:
                     "bound": dynesty_kwargs.get("bound", "multi"),
                     "sample": dynesty_kwargs.get("sample"),
                     "walks": dynesty_kwargs.get("walks"),
-                    "nruns": nruns, "seed": seed, "ndim": int(prior.ndim),
-                    "niter": int(sum(int(r.niter) for r in runs)),
-                    "ncall": int(sum(int(np.sum(r.ncall)) for r in runs)),
-                    "run_logz": run_logz.tolist(),
-                    "run_logzerr": run_err.tolist()}
+                    "facc": dynesty_kwargs.get("facc"),
+                    "seed": seed, "ndim": int(prior.ndim),
+                    "niter": int(results.niter),
+                    "ncall": int(np.sum(results.ncall))}
         provenance = fit_provenance(settings, prior)
 
         return {
@@ -328,8 +326,6 @@ class IsochroneFitter:
             "weights": weights,
             "logz": logz,
             "logzerr": logzerr,
-            "run_logz": run_logz.tolist(),
-            "run_logzerr": run_err.tolist(),
             "derived": derived,
             "param_names": param_names,
             "dynesty_results": results,
