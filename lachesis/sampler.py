@@ -7,16 +7,27 @@ analytic priors, the IMF*dm_deep weight is folded into the log-likelihood.
 
 import numpy as np
 
-from lachesis.binary import binary_log_likelihood
+from lachesis.binary import binary_apparent_mags, binary_log_likelihood
 from lachesis.interp import GridInterpolator
 from lachesis.likelihood import (
     log_likelihood,
     build_likelihood_plan,
     validate_uncertainties,
     eval_likelihood_plan,
+    jitter_quadrature,
+    sample_jitter_conditional,
 )
 from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
+
+# Defaults (benchmarked in MOIRAI 2026-11 on a K dwarf, a K giant and an M
+# dwarf, 16 seeds each): nlive=2000 x 4 independent runs gives a fit-to-fit
+# ln Z SD <= 0.16 with the quoted error matching that scatter. A single run's
+# logzerr assumes perfect constrained-prior sampling and undercounts the
+# run-to-run scatter of a peaked likelihood by 1.5-3.5x.
+DEFAULT_NLIVE = 2000
+DEFAULT_DLOGZ = 0.01
+DEFAULT_NRUNS = 4
 
 
 class IsochroneFitter:
@@ -44,6 +55,7 @@ class IsochroneFitter:
         binary: bool = False,
         imf: str = "chabrier",
         external_kdes: dict | None = None,
+        jitter_marginal: bool = True,
     ):
         self.interp = interp
         self.bc_table = bc_table
@@ -62,18 +74,27 @@ class IsochroneFitter:
             jitter_range=jitter_range,
             binary=binary,
             imf=imf,
+            jitter_marginal=jitter_marginal,
         )
 
     def fit(
         self,
         observed: dict[str, float],
         uncertainties: dict[str, float],
-        nlive: int = 500,
-        dlogz: float = 0.01,
+        nlive: int = DEFAULT_NLIVE,
+        dlogz: float = DEFAULT_DLOGZ,
         verbose: bool = True,
+        nruns: int = DEFAULT_NRUNS,
+        seed: int | None = None,
         **dynesty_kwargs,
     ) -> dict:
-        """Run nested sampling."""
+        """Run nested sampling.
+
+        ``nruns`` independent runs (each with its own random stream spawned
+        from ``seed``): ln Z is their mean and its error
+        ``max(SD/sqrt(nruns), sqrt(mean(run_err^2)/nruns))``, the posterior the
+        merged run. ``nruns=1`` restores a single run.
+        """
         import dynesty
         from dynesty.utils import resample_equal
 
@@ -82,6 +103,7 @@ class IsochroneFitter:
         bc = self.bc_table
         obs = observed
         unc = uncertainties
+        self._last_obs, self._last_unc = observed, uncertainties
         is_binary = self._binary
         # ONE jitter term per photometric band (ARIADNE-style). The ordered
         # photometric bands (observed-dict order == the order the plan, the njit
@@ -92,6 +114,13 @@ class IsochroneFitter:
         prior.set_jitter_bands(_phot_bands)
         param_names = prior.param_names
         ext_kdes = self._external_kdes
+        nruns = int(nruns)
+        if nruns < 1:
+            raise ValueError(f"nruns must be >= 1, got {nruns}")
+        # Jitter integrated out of the likelihood (quadrature) when the prior
+        # says so and there is photometry to carry it.
+        jitter_quad = (jitter_quadrature(*prior.jitter_range)
+                       if prior.jitter_marginal and prior.jitter_bands else None)
 
         # Precompute the parameter-independent part of the likelihood once
         # (single-star path only). The hot loop then skips rebuilding sets /
@@ -110,7 +139,8 @@ class IsochroneFitter:
             if not ext_kdes:
                 plan, _hp, _const = like_plan
                 try:
-                    njit_args = build_njit_args(interp, bc, prior, plan, _const)
+                    njit_args = build_njit_args(interp, bc, prior, plan, _const,
+                                                jitter_quad=jitter_quad)
                 except Exception:
                     njit_args = None
 
@@ -197,14 +227,14 @@ class IsochroneFitter:
                     log_age=log_age, feh=feh,
                     distance=distance, av=av,
                     observed=obs, uncertainties=unc,
-                    jitter=jitter,
+                    jitter=jitter, jitter_quad=jitter_quad,
                 )
             else:
                 plan, has_phot, const = like_plan
                 lnl = eval_likelihood_plan(
                     plan, has_phot, const, predicted, feh,
                     bc_table=bc, distance=distance, av=av,
-                    jitter=jitter,
+                    jitter=jitter, jitter_quad=jitter_quad,
                 )
 
             if not np.isfinite(lnl):
@@ -214,7 +244,10 @@ class IsochroneFitter:
 
         dynesty_kwargs.setdefault("sample", "rwalk")
 
-        def _run(bound: str | None):
+        dynesty_kwargs.pop("rstate", None)
+        streams = np.random.SeedSequence(seed).spawn(nruns + 1)
+
+        def _run(bound: str | None, k: int):
             kw = dict(dynesty_kwargs)
             if bound is not None:
                 kw["bound"] = bound
@@ -223,6 +256,7 @@ class IsochroneFitter:
                 prior.prior_transform,
                 ndim=prior.ndim,
                 nlive=nlive,
+                rstate=np.random.default_rng(streams[k]),
                 **kw,
             )
             s.run_nested(dlogz=dlogz, print_progress=verbose)
@@ -237,29 +271,115 @@ class IsochroneFitter:
         # IndexError("Out of bounds on buffer access ...") from deep inside
         # scipy.cluster._vq. Workaround: retry with bound='single', which
         # uses a single ellipsoid and never calls kmeans2.
-        try:
-            sampler = _run(bound=None)
-        except IndexError as e:
-            if "Out of bounds on buffer access" not in str(e):
-                raise
-            sampler = _run(bound="single")
-        results = sampler.results
+        def _one(k):
+            try:
+                sampler = _run(None, k)
+            except IndexError as e:
+                if "Out of bounds on buffer access" not in str(e):
+                    raise
+                sampler = _run("single", k)
+            return sampler.results
+
+        runs = [_one(k) for k in range(nruns)]
+        run_logz = np.array([float(r.logz[-1]) for r in runs])
+        run_err = np.array([float(r.logzerr[-1]) for r in runs])
+        if nruns == 1:
+            results = runs[0]
+            logz, logzerr = float(run_logz[0]), float(run_err[0])
+        else:
+            from dynesty.utils import merge_runs
+            results = merge_runs(runs)
+            logz = float(run_logz.mean())
+            logzerr = float(max(run_logz.std(ddof=1) / np.sqrt(nruns),
+                                np.sqrt(np.mean(run_err ** 2) / nruns)))
 
         weights = np.exp(results.logwt - results.logz[-1])
         weights /= weights.sum()
-        samples = resample_equal(results.samples, weights)
+        post_rng = np.random.default_rng(streams[nruns])
+        samples = resample_equal(results.samples, weights, rstate=post_rng)
 
         derived = self._compute_derived(samples)
+        param_names = list(param_names)
+
+        if jitter_quad is not None:
+            # Restore the per-band ``<band>_noise`` posterior: one draw of
+            # j | theta, data per (equal-weight) posterior sample, appended
+            # under the sampled-jitter names so every consumer sees the same
+            # layout as a sampled-jitter fit.
+            draws = self._draw_jitter(samples, param_names, post_rng)
+            samples = np.hstack([samples, draws])
+            param_names += prior.jitter_names
+
+        from lachesis.provenance import fit_provenance
+        settings = {"engine": "dynesty", "version": str(dynesty.__version__),
+                    "nlive": int(nlive), "dlogz": float(dlogz),
+                    "bound": dynesty_kwargs.get("bound", "multi"),
+                    "sample": dynesty_kwargs.get("sample"),
+                    "walks": dynesty_kwargs.get("walks"),
+                    "nruns": nruns, "seed": seed, "ndim": int(prior.ndim),
+                    "niter": int(sum(int(r.niter) for r in runs)),
+                    "ncall": int(sum(int(np.sum(r.ncall)) for r in runs)),
+                    "run_logz": run_logz.tolist(),
+                    "run_logzerr": run_err.tolist()}
+        provenance = fit_provenance(settings, prior)
 
         return {
             "samples": samples,
             "weights": weights,
-            "logz": results.logz[-1],
-            "logzerr": results.logzerr[-1],
+            "logz": logz,
+            "logzerr": logzerr,
+            "run_logz": run_logz.tolist(),
+            "run_logzerr": run_err.tolist(),
             "derived": derived,
-            "param_names": list(param_names),
+            "param_names": param_names,
             "dynesty_results": results,
+            "provenance": provenance,
         }
+
+    def _draw_jitter(self, samples, param_names, rng):
+        """``(n, n_band)`` draws of each band's jitter given each sample."""
+        prior = self.prior
+        bands = prior.jitter_bands
+        obs = np.array([self._last_obs[b] for b in bands], dtype=float)
+        sig = np.array([self._last_unc[b] for b in bands], dtype=float)
+        idx = {n: i for i, n in enumerate(param_names)}
+        out = np.full((samples.shape[0], len(bands)), np.nan)
+        for n, th in enumerate(samples):
+            mags = self._predict_mags(th, idx)
+            if mags is None:
+                continue
+            pred = np.array([mags.get(b, np.nan) for b in bands])
+            out[n] = sample_jitter_conditional(obs - pred, sig,
+                                               prior.jitter_range, rng)
+        return out
+
+    def _predict_mags(self, th, idx):
+        """Apparent magnitudes at one parameter vector (None off grid)."""
+        bc = self.bc_table
+        i_dist, i_av = idx.get("distance"), idx.get("Av")
+        if bc is None or i_dist is None:
+            return None
+        dist = float(th[i_dist])
+        av = float(th[i_av]) if i_av is not None else 0.0
+        if not (dist > 0):
+            return None
+        eep, la, feh = float(th[idx["eep"]]), float(th[idx["log_age"]]), float(th[idx["feh"]])
+        if self._binary:
+            return binary_apparent_mags(
+                self.interp, bc=bc, eep_primary=eep,
+                eep_secondary=float(th[idx["eep_secondary"]]),
+                log_age=la, feh=feh, distance=dist, av=av)
+        vini = float(th[idx["vini"]]) if "vini" in idx else None
+        p = self.interp(eep=eep, log_age=la, feh=feh, vini=vini)
+        teff = p.get("Teff")
+        if teff is None or not np.isfinite(teff):
+            lt = p.get("log_Teff", np.nan)
+            teff = 10.0 ** lt if np.isfinite(lt) else np.nan
+        logg, mbol = p.get("log_g", np.nan), p.get("Mbol", np.nan)
+        if not (np.isfinite(teff) and np.isfinite(logg) and np.isfinite(mbol)):
+            return None
+        return bc.get_apparent_mag(mbol=mbol, teff=teff, logg=logg, feh=feh,
+                                   av=av, distance_pc=dist)
 
     def _compute_derived(self, samples: np.ndarray) -> dict[str, np.ndarray]:
         """Evaluate grid at each posterior sample (primary component)."""
