@@ -106,6 +106,8 @@ def display_routine(fitter):
     print(colored(setup["sample"], c))
     print(colored(f'{_T3}N threads : ', c), end='')
     print(colored(str(setup["threads"]), c))
+    print(colored(f'{_T3}Independent runs : ', c), end='')
+    print(colored(str(setup.get("nruns", 1)), c))
     print()
 
 

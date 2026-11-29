@@ -13,7 +13,8 @@ from lachesis.plotter import ISOPlotter
 
 
 def fit(starname, ra=None, dec=None, gaia_id=None,
-        grids=None, bma=True, nlive=500, dlogz=0.01, verbose=True):
+        grids=None, bma=True, nlive=2000, dlogz=0.01, verbose=True,
+        nruns=4, seed=None):
     """One-liner isochrone BMA fit.
 
     Parameters
@@ -30,11 +31,16 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
     bma : bool
         Use Bayesian Model Averaging (default True).
     nlive : int
-        Number of live points for nested sampling.
+        Number of live points for nested sampling (default 2000).
     dlogz : float
         Stopping criterion for nested sampling.
     verbose : bool
         Print progress.
+    nruns : int
+        Independent nested-sampling runs per grid (default 4); ln Z is their
+        mean, its error the standard error from their scatter.
+    seed : int, optional
+        Seed for the nested-sampling random streams (reproducible fits).
 
     Returns
     -------
@@ -90,7 +96,8 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
     if grids is not None:
         f.grids = grids
     f.bma = bma
-    f.setup = ["dynesty", nlive, dlogz, "multi", "rwalk", 1, False]
+    f.setup = ["dynesty", nlive, dlogz, "multi", "rwalk", 1, False, None, nruns]
+    f.seed = seed
     f.verbose = verbose
     f.initialize()
 

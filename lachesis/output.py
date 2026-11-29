@@ -153,6 +153,18 @@ def to_inference_data(
     idata.attrs["log_evidence"] = logz
     idata.attrs["grid_name"] = grid_name
     idata.attrs["lachesis_version"] = _lachesis_version()
+    # Provenance: the code commit and the resolved sampler settings behind the
+    # stored evidence (JSON strings: netCDF attributes are scalars).
+    from lachesis.provenance import code_provenance, to_attr
+    idata.attrs["lachesis_commit"] = code_provenance()["lachesis_commit"]
+    if fit_result is not None and fit_result.get("provenance"):
+        idata.attrs["provenance"] = to_attr(fit_result["provenance"])
+    if per_grid_results:
+        per = {g: r.get("provenance") for g, r in per_grid_results.items()
+               if r.get("provenance")}
+        if per:
+            idata.attrs["provenance"] = to_attr(
+                dict(code_provenance(), per_grid=per))
 
     return idata
 

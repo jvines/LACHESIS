@@ -51,7 +51,7 @@ def loglike_kernel(
     feh_present, feh_obs, feh_sig, feh_logsig,
     has_phot, bc_grid, bc_teff_ax, bc_logg_ax, bc_feh_ax, bc_av_ax, n_bands,
     phot_idx, phot_obs, phot_sig,
-    imf_type, const,
+    imf_type, const, marg_j2, marg_logw,
     eep, log_age, feh, distance, av, jitter,
 ):
     vals = _trilinear(grid_data, feh_ax, age_ax, eep_ax, feh, log_age, eep, n_cols)
@@ -101,10 +101,31 @@ def loglike_kernel(
         # sigma_eff[k]^2 = sigma_cat[k]^2 + jitter[k]^2. `jitter` is the
         # per-band array aligned with phot_idx; the log-sigma normalisation is
         # per-band (depends on the sampled jitter) so cannot be precomputed.
+        # With ``marg_logw`` non-empty the jitter is integrated out by
+        # Gauss-Legendre quadrature over its log-uniform prior instead
+        # (see likelihood.jitter_quadrature); ``jitter`` is then ignored.
+        nq = marg_logw.shape[0]
         for k in range(phot_idx.shape[0]):
             m = offset - bcvals[phot_idx[k]]
             if np.isnan(m):
                 return -np.inf
+            if nq > 0:
+                d = phot_obs[k] - m
+                d2 = d * d
+                sb = phot_sig[k] * phot_sig[k]
+                amax = -np.inf
+                for q in range(nq):
+                    s2 = sb + marg_j2[q]
+                    a = marg_logw[q] - 0.5 * d2 / s2 - 0.5 * np.log(s2)
+                    if a > amax:
+                        amax = a
+                tot = 0.0
+                for q in range(nq):
+                    s2 = sb + marg_j2[q]
+                    tot += np.exp(marg_logw[q] - 0.5 * d2 / s2
+                                  - 0.5 * np.log(s2) - amax)
+                lnl += amax + np.log(tot)
+                continue
             jk = jitter[k]
             sig2 = phot_sig[k] * phot_sig[k] + jk * jk
             d = phot_obs[k] - m
@@ -123,7 +144,7 @@ def _imf_type(prior):
     return IMF_CHABRIER
 
 
-def build_njit_args(interp, bc_table, prior, plan, const):
+def build_njit_args(interp, bc_table, prior, plan, const, jitter_quad=None):
     """Assemble the static njit-kernel arguments from a likelihood plan.
 
     Returns a tuple ready to splat before the (eep, log_age, feh, distance, av)
@@ -195,4 +216,8 @@ def build_njit_args(interp, bc_table, prior, plan, const):
         np.asarray(phot_idx, dtype=np.int64), np.asarray(phot_obs, dtype=np.float64),
         np.asarray(phot_sig, dtype=np.float64),
         _imf_type(prior), float(const),
+        (np.asarray(jitter_quad[0], dtype=np.float64) if jitter_quad is not None
+         else np.empty(0, dtype=np.float64)),
+        (np.asarray(jitter_quad[1], dtype=np.float64) if jitter_quad is not None
+         else np.empty(0, dtype=np.float64)),
     )
