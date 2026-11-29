@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Nested-sampling ln Z is reproducible between seeds** (port of MOIRAI
+  118f3bd). The per-band photometric jitter, log-uniform on (1e-3, 0.5) mag,
+  combined with ~1 mmag Gaia errors made one funnel per band that rwalk filled
+  differently on every run. The jitter is now integrated out of the likelihood
+  by 32-node Gauss-Legendre quadrature in ln j (same model, same prior, same
+  evidence; njit kernel, plan and binary paths), and each band's
+  `<band>_noise` is drawn from p(j | theta, data) after the fit and appended to
+  the samples. `Fitter.jitter_marginal = False` restores the sampled jitter.
+- **YaPSI leading mass clamps are out of grid.** Isochrones that start with a
+  constant-mass pad (0.6005 Msun, then a +0.2-0.6 Msun jump; 8 [Fe/H]=+0.4
+  isochrones stack a 1.9954 Msun block before it) are masked on load instead of
+  interpolated into a likelihood wall at the grid edge.
+
+### Changed
+- **ln Z is the mean of 4 independent runs at nlive 2000** (new defaults;
+  setup slot 8 = `nruns`, slot 7 = `walks`, `None` = default). Its error is
+  max(SD/sqrt(4), sqrt(mean(run_err^2)/4)); the posterior is the merged run.
+  `Fitter.seed` seeds every run reproducibly (one stream per grid).
+- **Provenance.** Every fit records the LACHESIS commit (`LACHESIS_COMMIT` for
+  non-git installs), the resolved sampler settings, the per-run ln Z and the
+  jitter treatment in `result["provenance"]` and the `.nc` attributes.
+
 ## [1.0.13] - 2026-11-27
 
 ### Changed
