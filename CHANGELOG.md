@@ -15,15 +15,30 @@
   constant-mass pad (0.6005 Msun, then a +0.2-0.6 Msun jump; 8 [Fe/H]=+0.4
   isochrones stack a 1.9954 Msun block before it) are masked on load instead of
   interpolated into a likelihood wall at the grid edge.
+- **A grid whose mass range the star lies outside leaves the BMA.** When at
+  least half the initial-mass posterior sits within max(0.03 Msun, 5%) of an
+  end of the grid's mass range, the grid is dropped (recorded in
+  `dropped_grids`), as the [Fe/H] rail drop does for metallicity. HD 216899
+  (~0.53 Msun) on YaPSI (tracks from 0.60 Msun) put 100% of its posterior
+  within 0.02 Msun of the floor, and its ln Z scattered by 1-7 nats between
+  seeds against a quoted 0.09.
 
 ### Changed
-- **ln Z is the mean of 4 independent runs at nlive 2000** (new defaults;
-  setup slot 8 = `nruns`, slot 7 = `walks`, `None` = default). Its error is
-  max(SD/sqrt(4), sqrt(mean(run_err^2)/4)); the posterior is the merged run.
-  `Fitter.seed` seeds every run reproducibly (one stream per grid).
+- **One dynesty run per grid, with an honest error.** ln Z and its error are
+  the run's own. dynesty's logzerr is right for independent constrained-prior
+  draws (jitter_run/resample_run give the same value); the excess
+  seed-to-seed scatter (up to 2x the quoted error) came from rwalk proposals
+  that had not decorrelated in the curved age-EEP-[Fe/H] posterior. rwalk now
+  takes max(50, 10 * ndim) steps (setup slot 7 = `walks`, `None` = this
+  default) at target acceptance 0.25 instead of dynesty's 0.5. On HD 209458
+  and HD 216899 (nlive 2000, 12 seeds per grid) the seed SD is 0.8-1.2 times
+  the quoted error on every grid, at ~1.2M likelihood calls per fit
+  (tests/benchmarks/evidence_reproducibility.json). Defaults nlive 2000,
+  dlogz 0.01. `Fitter.seed` seeds the run reproducibly (one stream per grid).
 - **Provenance.** Every fit records the LACHESIS commit (`LACHESIS_COMMIT` for
-  non-git installs), the resolved sampler settings, the per-run ln Z and the
-  jitter treatment in `result["provenance"]` and the `.nc` attributes.
+  non-git installs), the resolved sampler settings (walks, facc, seed, ncall,
+  niter) and the jitter treatment in `result["provenance"]` and the `.nc`
+  attributes.
 
 ## [1.0.13] - 2026-11-27
 
