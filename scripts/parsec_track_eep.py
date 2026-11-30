@@ -65,9 +65,20 @@ the last 4.5 dex before each track's ZAMS, f = 1 - (log t_ZAMS - log t)/4.5:
 monotonic in mass at fixed age (t_ZAMS falls with mass), and at fixed f the
 mass moves with age only as dlog M = dlog t / s_Z. Every star still
 contracting at a grid age (>= 10^5 yr) has t_ZAMS <= 10^9.4 yr, so it lies
-inside that window. Tracks whose ZAMS age falls with mass non-monotonically
-(PARSEC has a few at 1.05-1.15 Msun and among very massive stars) are left
-to the caller, which drops the offending node.
+inside that window.
+
+MONOTONE ZAMS CLOCK. t_ZAMS does not fall strictly with mass in every set:
+it rises by ~0.04 dex at 1.05 -> 1.10 Msun (Z = 0.004, convective-core onset)
+and at 3.2 -> 3.4 Msun (Z = 0.014), and among very massive stars. Both clocks
+(PMS window and MS start) therefore use clock_tzams, a strictly decreasing
+fit of log t_ZAMS(M): the least-squares non-increasing fit, with each tied
+block replaced by a straight line in log M between its neighbours (ties
+would put a range of masses on one EEP). It differs from the track's own ZAMS
+by at most a few 0.01 dex, only at those masses. Without it the caller had to
+drop 350 non-monotonic track nodes, each leaving a mass gap along the
+isochrone (0.99 -> 1.13 Msun between neighbouring EEPs at [M/H] = -0.75,
+log t = 6.1); with it 33 nodes are dropped and no gap is left (no cell has a
+step along EEP more than 15% larger than its neighbours outside >= 10 Msun).
 
 Post-MS EEPs are not taken from the tracks at all (rebuild_parsec_eep.py
 assigns them per isochrone).
@@ -83,6 +94,7 @@ TEFF_W, LOGL_W, AGE_W = 2.0, 0.125, 0.05
 ZAMS_LGRAV = 0.01
 TAMS_HCEN = 1e-4
 PMS_DEX = 4.5
+PMS_MODE = "max"
 TAMS_FIT_SPAN = 1.5
 PMS_EEP, ZAMS_EEP, TAMS_EEP = 1.0, 202.0, 454.0
 # Solar (Z/X) of PARSEC v1.2S / CMD: [M/H] = log10(Z/X) - log10(0.0207).
@@ -164,6 +176,7 @@ class Track:
         lt, ll = t["LOG_TE"], t["LOG_L"]
         z = [(1 - w) * x[k - 1] + w * x[k] for x in (la, lt, ll)]
         self.log_tzams = float(z[0])
+        self.clock_tzams = self.log_tzams   # monotone in mass, see load_tracks
         j0 = i0
         if MS_MODE != "metric":
             j0 = max(i0, int(np.argmax(age >= 10.0 ** (z[0] - PMS_DEX))))
@@ -184,21 +197,64 @@ class Track:
             if MS_MODE == "metric":
                 fp = _metric_fraction(plt, pll, pla)
             else:
-                fp = np.maximum(_metric_fraction(plt, pll, pla),
-                                _age_fraction(pla, pla[-1] - PMS_DEX,
-                                              pla[-1]))
+                tz = self.clock_tzams
+                fa = _age_fraction(pla, tz - PMS_DEX, tz)
+                fp = (fa if PMS_MODE == "age" else
+                      np.maximum(_metric_fraction(plt, pll, pla), fa))
             pms = PMS_EEP + (ZAMS_EEP - PMS_EEP) * fp
         else:
             pms = np.array([ZAMS_EEP])
         if MS_MODE == "metric":
             fm = _metric_fraction(mlt, mll, mla)
         else:
-            fm = _age_fraction(mla, mla[0], self.log_tams)
+            fm = _age_fraction(mla, self.clock_tzams, self.log_tams)
         ms = ZAMS_EEP + (TAMS_EEP - ZAMS_EEP) * fm
         a = np.concatenate([pla[:-1], mla])
         e = np.concatenate([pms[:-1], ms])
         keep = np.concatenate([[True], np.diff(a) > 0])
         return a[keep], e[keep]
+
+
+def decreasing_fit(y) -> np.ndarray:
+    """Least-squares non-increasing fit (pool-adjacent-violators)."""
+    blocks = []                      # [mean, weight, count]
+    for v in np.asarray(y, float):
+        blocks.append([v, 1.0, 1])
+        while len(blocks) > 1 and blocks[-2][0] < blocks[-1][0]:
+            m2, w2, n2 = blocks.pop()
+            m1, w1, n1 = blocks.pop()
+            blocks.append([(m1 * w1 + m2 * w2) / (w1 + w2), w1 + w2, n1 + n2])
+    return np.concatenate([[m] * n for m, _, n in blocks])
+
+
+def strictly_decreasing(y, mass) -> np.ndarray:
+    """Non-increasing least-squares fit of y(mass), with every tied block
+    replaced by a straight line in log mass between its neighbours (or, at an
+    end, continued with the neighbouring slope), so the result falls
+    strictly. Ties would give a range of masses one EEP, which the caller
+    must then drop, leaving a mass gap along the isochrone."""
+    f = decreasing_fit(y)
+    lm = np.log10(np.asarray(mass, float))
+    n, i = len(f), 0
+    while i < n:
+        j = i
+        while j + 1 < n and f[j + 1] == f[i]:
+            j += 1
+        if j > i:
+            if 0 < i and j < n - 1:
+                f[i:j + 1] = np.interp(lm[i:j + 1], [lm[i - 1], lm[j + 1]],
+                                       [f[i - 1], f[j + 1]])
+            else:
+                k0, k1 = (j + 1, j + 2) if i == 0 else (i - 2, i - 1)
+                if 0 <= k0 < n and 0 <= k1 < n and lm[k1] != lm[k0]:
+                    slope = min((f[k1] - f[k0]) / (lm[k1] - lm[k0]), -1e-3)
+                else:
+                    slope = -1.0
+                ref = j + 1 if i == 0 else i - 1
+                if 0 <= ref < n:
+                    f[i:j + 1] = f[ref] + slope * (lm[i:j + 1] - lm[ref])
+        i = j + 1
+    return f
 
 
 def load_tracks(track_dir: Path) -> dict[float, Track]:
@@ -211,6 +267,11 @@ def load_tracks(track_dir: Path) -> dict[float, Track]:
             tracks[m] = tr
     if MS_MODE == "metric" or not tracks:
         return tracks
+    ms_sorted = sorted(tracks)
+    clock = strictly_decreasing([tracks[m].log_tzams for m in ms_sorted],
+                                ms_sorted)
+    for m, c in zip(ms_sorted, clock):
+        tracks[m].clock_tzams = float(c)
     real = sorted(m for m, tr in tracks.items() if tr.real_tams)
     capped = [m for m, tr in tracks.items() if not tr.real_tams]
     if not capped:

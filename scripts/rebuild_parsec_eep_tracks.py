@@ -42,10 +42,12 @@ exceed that again until 0.80). A second contributor was the ZAMS detector
 taking the first model with |L_GRAV| < 0.01: L_GRAV overshoots below zero and
 on the sparsely sampled 0.60 Msun track that model came 1.2e8 yr late, after
 the 0.55 Msun ZAMS. parsec_track_eep.py now interpolates the L_GRAV crossing
-and measures MS progress as the larger of the metric and the log-age fraction,
-which is strictly monotonic in mass at fixed age; ``lookup_at`` no longer
-flattens anything and drops (and reports) any residual non-monotonic track
-node instead. Post-MS is unchanged.
+and measures MS progress as the log-age fraction between a strictly
+mass-monotone ZAMS clock and the TAMS, which is strictly monotonic in mass at
+fixed age (see its module doc); ``lookup_at`` no longer flattens anything and
+drops (and reports) any residual non-monotonic track node instead (33 of
+them). Post-MS is unchanged except at EEP 455-476 of 11 young isochrones of
+> 100 Msun stars (log t 6.45-6.95), where the TAMS hand-off moved.
 
 RAW DATA. Canonical, read-only: akane
 ``/mnt/user/jvnas/astronomy/models/isochrones/parsec/`` -- ``raw/`` holds the
@@ -244,9 +246,11 @@ if __name__ == "__main__":
     ap.add_argument("--out", type=Path, default=OUT)
     ap.add_argument("--ms-mode", choices=["hybrid", "metric"], default="hybrid",
                     help="metric reproduces the pre-fix defect (diagnostics)")
+    ap.add_argument("--pms-mode", choices=["max", "age"], default="max")
     args = ap.parse_args()
     RAW, TRACKS, OUT = args.raw, args.tracks, args.out
     _track_module().MS_MODE = args.ms_mode
+    _track_module().PMS_MODE = args.pms_mode
     cube, feh, age, eep = build_cube()
     print(f"non-monotonic track nodes dropped in {len(DROPPED)} "
           f"(feh, age) curves; {sum(len(d[2]) for d in DROPPED)} nodes")
