@@ -65,7 +65,8 @@ def _reconstruct_sparse(f) -> np.ndarray:
     return flat.reshape(shape)
 
 
-def _mask_sentinel_plateaus(data, m_idx, eep_axis, min_run=5):
+def _mask_sentinel_plateaus(data, m_idx, eep_axis, min_run=5,
+                            min_lead_run=2):
     """NaN-mask cells that are obviously sentinel-filled by the regrid.
 
     PARSEC's shipped HDF5 has many (Fe/H, age) slices where the EEP axis is
@@ -81,6 +82,18 @@ def _mask_sentinel_plateaus(data, m_idx, eep_axis, min_run=5):
     NaN/edge or is itself ≥ ``min_run`` cells long. Short plateaus (≤
     ``min_run-1``) are kept and handled by ``compute_dm_deep``'s linear
     interpolation across the plateau.
+
+    A LEADING plateau, i.e. the first finite cells of an isochrone all at one
+    initial mass followed by a jump, is the same artefact at the low-mass end:
+    the regrid clamps the mass to the grid's lowest track (YaPSI: 0.6005 Msun
+    over a median 7 EEPs, then +0.2 Msun in one step, in 114 of its 570
+    isochrones). Mass cannot stay fixed while the other columns move along an
+    isochrone, and interpolating from such a cell to the next real one blends a
+    clamped state with a 0.2 Msun heavier star: a non-physical likelihood wall
+    at the grid edge that nested sampling hits differently on every run (an M
+    dwarf at 0.6 Msun scattered by 0.5 in ln Z). A leading run of
+    ``>= min_lead_run`` equal masses followed by a finite, different mass is
+    masked as out of grid.
     """
     arr = np.moveaxis(data[..., m_idx], eep_axis, -1)
     *batch_shape, n_eep = arr.shape
@@ -88,6 +101,20 @@ def _mask_sentinel_plateaus(data, m_idx, eep_axis, min_run=5):
 
     for b in range(flat.shape[0]):
         m = flat[b]
+        # Repeat: a few YaPSI [Fe/H]=+0.4 isochrones stack two clamps (a
+        # 1.9954 Msun block, then the 0.6005 Msun one, then the real track).
+        while True:
+            fin = np.flatnonzero(np.isfinite(m))
+            if fin.size <= min_lead_run:
+                break
+            i0 = fin[0]
+            j = i0 + 1
+            while j < n_eep and np.isfinite(m[j]) and m[j] == m[i0]:
+                j += 1
+            if j - i0 >= min_lead_run and j < n_eep and np.isfinite(m[j]):
+                m[i0:j] = np.nan
+            else:
+                break
         # Walk EEP axis; identify runs of equal-finite values
         i = 0
         while i < n_eep:

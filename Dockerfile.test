@@ -1,0 +1,15 @@
+# Test image for LACHESIS: the package with its dev extras and the SFD'98
+# dust map baked in (tests/conftest.py finds it through LACHESIS_DUSTMAPS_DIR).
+#   docker build -f Dockerfile.test -t lachesis-test .
+#   docker run --rm -v "$PWD":/src -w /src lachesis-test python -m pytest -q
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir uv
+COPY pyproject.toml /tmp/pp/pyproject.toml
+RUN cd /tmp/pp && uv pip install --system -r pyproject.toml --extra dev
+ENV LACHESIS_DUSTMAPS_DIR=/opt/dustmaps \
+    NUMBA_CACHE_DIR=/tmp/numba MPLCONFIGDIR=/tmp/mpl OMP_NUM_THREADS=1
+COPY lachesis/dustdata.py /tmp/pp/dustdata.py
+RUN python /tmp/pp/dustdata.py SFD /opt/dustmaps && chmod -R a+rX /opt/dustmaps
+RUN git config --system --add safe.directory '*'

@@ -95,8 +95,79 @@ def build_likelihood_plan(interp, observed, uncertainties, bc_table=None):
     return plan, has_phot, const
 
 
+# --- per-band jitter integrated out of the likelihood -----------------------
+#
+# Each per-band excess-noise term j_k carries a log-uniform (Jeffreys) prior on
+# [lo, hi]. Sampling it alongside the physical parameters creates a funnel per
+# band: as j_k -> lo the likelihood rises only where band k fits to its
+# catalogue error (~1 mmag for Gaia), a thin neck the rwalk sampler fills
+# differently on every run, so ln Z scattered by 0.4-1.3 nats between seeds.
+# Each band carries one row, so the integral over j_k is one-dimensional and is
+# done by Gauss-Legendre quadrature in t = ln j:
+#
+#   L_k = 1/ln(hi/lo) * int_{ln lo}^{ln hi} N(d_k | 0, s_k^2 + e^{2t}) dt
+#
+# Same model, same jitter prior, same evidence; only the integration over j
+# moves from the sampler to quadrature. Port of moirai.likelihood (118f3bd).
+
+JITTER_QUAD_NODES = 32
+
+
+def jitter_quadrature(lo, hi, n_nodes=JITTER_QUAD_NODES):
+    """Gauss-Legendre nodes for a log-uniform prior on ``[lo, hi]``.
+
+    Returns ``(j2, logw)``: the squared jitter at each node and the log of its
+    prior-normalised weight (``sum(exp(logw)) == 1``)."""
+    lo, hi = float(lo), float(hi)
+    if not (0.0 < lo < hi) or not math.isfinite(hi):
+        raise ValueError(f"jitter range must satisfy 0 < lo < hi, got {(lo, hi)}")
+    x, w = np.polynomial.legendre.leggauss(int(n_nodes))
+    a, b = math.log(lo), math.log(hi)
+    t = 0.5 * (b - a) * x + 0.5 * (b + a)
+    # (b - a)/2 * w_q * [1/(b - a)] = w_q / 2
+    return np.exp(2.0 * t), np.log(0.5 * w)
+
+
+def marginal_band_loglike(d, sigma, j2, logw):
+    """log int N(d | 0, sigma^2 + j^2) p(j) dj over the quadrature nodes,
+    without the -0.5 log(2 pi) (the plan's ``const`` carries it)."""
+    s2 = sigma * sigma + j2
+    a = logw - 0.5 * d * d / s2 - 0.5 * np.log(s2)
+    m = float(a.max())
+    return m + math.log(float(np.exp(a - m).sum()))
+
+
+def sample_jitter_conditional(resid, sigma, jitter_range, rng, n_grid=512):
+    """Draw each band's ``j_k`` from ``p(j_k | theta, data)``.
+
+    ``resid``/``sigma`` are the per-band residuals (obs - pred) and catalogue
+    errors at one posterior point. The sampled-jitter posterior is recovered by
+    one such draw per posterior sample. Fine grid in ``ln j`` over the prior
+    range, inverse-CDF with uniform placement inside the chosen cell. NaN for a
+    band whose residual is non-finite."""
+    lo, hi = jitter_range
+    t = np.linspace(math.log(lo), math.log(hi), int(n_grid) + 1)
+    tc = 0.5 * (t[1:] + t[:-1])
+    j2 = np.exp(2.0 * tc)
+    resid = np.asarray(resid, dtype=np.float64)
+    sigma = np.asarray(sigma, dtype=np.float64)
+    out = np.full(resid.shape[0], np.nan)
+    for k in range(resid.shape[0]):
+        if not np.isfinite(resid[k]):
+            continue
+        s2 = sigma[k] * sigma[k] + j2
+        lp = -0.5 * (np.log(s2) + resid[k] * resid[k] / s2)
+        p = np.exp(lp - lp.max())
+        c = np.cumsum(p)
+        i = int(np.searchsorted(c, rng.random() * c[-1], side="right"))
+        i = min(i, tc.shape[0] - 1)
+        out[k] = math.exp(t[i] + rng.random() * (t[i + 1] - t[i]))
+    return out
+
+
 def eval_likelihood_plan(plan, has_phot, const, predicted, feh,
-                          bc_table=None, distance=None, av=None, jitter=None):
+                          bc_table=None, distance=None, av=None, jitter=None,
+                          jitter_quad=None):
     """Evaluate the Gaussian log-likelihood from a precomputed plan.
 
     ``predicted`` must already be the grid interpolation at the sampled
@@ -106,6 +177,10 @@ def eval_likelihood_plan(plan, has_phot, const, predicted, feh,
     per photometric band added in quadrature to that band's catalogue
     uncertainty, ordered to match the photometric entries of ``plan`` (i.e.
     observed-dict order). ``None`` recovers the fixed-error likelihood exactly.
+
+    ``jitter_quad = (j2, logw)`` (from ``jitter_quadrature``) integrates each
+    band's jitter over its log-uniform prior instead; ``jitter`` is then
+    ignored.
     """
     pred_mags = None
     if has_phot:
@@ -135,7 +210,9 @@ def eval_likelihood_plan(plan, has_phot, const, predicted, feh,
             pred = pred_mags.get(key, np.nan)
         if pred != pred:  # NaN, without np.isnan overhead
             return -np.inf
-        if kind == _KIND_PHOT and jitter is not None:
+        if kind == _KIND_PHOT and jitter_quad is not None:
+            lnl += marginal_band_loglike(obs - pred, sigma, *jitter_quad)
+        elif kind == _KIND_PHOT and jitter is not None:
             # ONE jitter term per band: sigma_eff^2 = sigma_cat^2 + jitter[k]^2.
             jk = jitter[phot_k]
             phot_k += 1

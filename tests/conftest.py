@@ -17,6 +17,17 @@ SAMPLE_ISO = TEST_DATA / "MIST_v1.2_feh_p0.00_afe_p0.0_vvcrit0.4_basic.iso"
 FULL_ISO = TEST_DATA / "MIST_v1.2_feh_p0.00_afe_p0.0_vvcrit0.4_full.iso"
 
 
+# The SFD'98 map that Star queries for the line-of-sight Av bound: baked into
+# the test image (Dockerfile.test, LACHESIS_DUSTMAPS_DIR) or fetched once
+# (lachesis.dustdata, the same path users take).
+@pytest.fixture(scope="session", autouse=True)
+def _sfd_dustmap():
+    """Every Star built without an explicit Av queries SFD; make it present."""
+    from lachesis.dustdata import ensure_dustmap
+
+    ensure_dustmap("SFD")
+
+
 @pytest.fixture(autouse=True)
 def _no_live_esa(monkeypatch):
     """Treat the ESA Gaia archive as unavailable unless a test patches it.

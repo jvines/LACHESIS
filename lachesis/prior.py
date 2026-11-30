@@ -178,6 +178,7 @@ class IsochronePrior:
         jitter_range: tuple[float, float] | None = None,
         binary: bool = False,
         imf: str = "chabrier",
+        jitter_marginal: bool = True,
     ):
         self.eep_lo, self.eep_hi = eep_range
         self.age_lo, self.age_hi = age_range
@@ -256,7 +257,15 @@ class IsochronePrior:
         # parameter vector carries n_band jitter terms, each added in quadrature
         # to its own band. The ordered band list is supplied by the sampler once
         # the observed photometry is known, via ``set_jitter_bands``.
+        #
+        # jitter_marginal=True (default): the jitter is integrated out of the
+        # likelihood by quadrature (likelihood.jitter_quadrature), so the bands
+        # carry NO sampled dimension; sampling a log-uniform jitter made one
+        # funnel per band and ln Z irreproducible between seeds. False restores
+        # the sampled ``<band>_noise`` dimensions.
         self._fit_jitter = jitter_range is not None
+        self.jitter_marginal = bool(jitter_marginal)
+        self.jitter_range = tuple(jitter_range) if jitter_range is not None else None
         self._jitter_bands: list[str] = []
         self._has_jitter = False
         if self._fit_jitter:
@@ -273,7 +282,19 @@ class IsochronePrior:
         kernel. A no-op when jitter fitting is disabled.
         """
         self._jitter_bands = list(bands) if self._fit_jitter else []
-        self._has_jitter = len(self._jitter_bands) > 0
+        # Sampled jitter dimensions only when not integrated out.
+        self._has_jitter = (len(self._jitter_bands) > 0
+                            and not self.jitter_marginal)
+
+    @property
+    def jitter_bands(self) -> list[str]:
+        """Bands carrying a jitter term (sampled or integrated out)."""
+        return list(self._jitter_bands)
+
+    @property
+    def jitter_names(self) -> list[str]:
+        """``<band>_noise`` names of every jitter term (sampled or not)."""
+        return [f"{b}_noise" for b in self._jitter_bands]
 
     def _build_feh_kde(self, samples):
         """Build KDE + inverse CDF for sampling from an arbitrary distribution.
@@ -416,9 +437,12 @@ class IsochronePrior:
             names.append("Av")
         if self._has_vini:
             names.append("vini")
-        # ARIADNE-style per-band white-noise naming: "<band>_noise".
-        for b in self._jitter_bands:
-            names.append(f"{b}_noise")
+        # ARIADNE-style per-band white-noise naming: "<band>_noise". Only
+        # sampled jitter terms are dimensions; integrated-out ones are drawn
+        # after the fit (IsochroneFitter.fit) and appended to the samples.
+        if self._has_jitter:
+            for b in self._jitter_bands:
+                names.append(f"{b}_noise")
         return names
 
     @property

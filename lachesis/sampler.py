@@ -5,18 +5,48 @@ grid interpolation). Since dynesty's prior_transform can only encode
 analytic priors, the IMF*dm_deep weight is folded into the log-likelihood.
 """
 
+import warnings
+
 import numpy as np
 
-from lachesis.binary import binary_log_likelihood
+from lachesis.binary import binary_apparent_mags, binary_log_likelihood
 from lachesis.interp import GridInterpolator
 from lachesis.likelihood import (
     log_likelihood,
     build_likelihood_plan,
     validate_uncertainties,
     eval_likelihood_plan,
+    jitter_quadrature,
+    sample_jitter_conditional,
 )
 from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
+from lachesis.genealogy import (HOOK_FAILED_WARNING, genealogy_logz_err,
+                                record_dynesty_genealogy)
+
+# ln Z and its error come from ONE dynesty run. Two things made a single run's
+# ln Z scatter between seeds by more than dynesty's quoted error. (1) rwalk
+# proposals that had not decorrelated in the curved age-EEP-[Fe/H] posterior;
+# longer, bolder walks fix it: 10 steps per dimension (floor 50) at a target
+# acceptance of 0.25 instead of dynesty's 0.5. (2) Every replacement starts
+# from a copy of a live point, so the live set is a branching population whose
+# shares between separated regions drift; Skilling's sqrt(H/n) (and
+# jitter_run/resample_run, which reproduce it) cannot see that. The reported
+# error is therefore the genealogical bootstrap over founder families
+# (lachesis/genealogy.py), with dynesty's error kept in the provenance. On
+# HD 209458 and HD 216899, nlive 2000, 12 seeds per grid, the seed SD over the
+# quoted error is 0.77-1.17 on every grid (pooled rms z 0.96) at ~1.2M calls
+# per fit, half the cost of the previous four runs;
+# tests/benchmarks/evidence_reproducibility.json.
+DEFAULT_NLIVE = 2000
+DEFAULT_DLOGZ = 0.01
+DEFAULT_FACC = 0.25
+
+
+def default_walks(ndim: int) -> int:
+    """rwalk steps per proposal for an ``ndim``-dimensional fit:
+    ``max(50, 10 * ndim)``."""
+    return max(50, 10 * int(ndim))
 
 
 class IsochroneFitter:
@@ -44,6 +74,7 @@ class IsochroneFitter:
         binary: bool = False,
         imf: str = "chabrier",
         external_kdes: dict | None = None,
+        jitter_marginal: bool = True,
     ):
         self.interp = interp
         self.bc_table = bc_table
@@ -62,18 +93,25 @@ class IsochroneFitter:
             jitter_range=jitter_range,
             binary=binary,
             imf=imf,
+            jitter_marginal=jitter_marginal,
         )
 
     def fit(
         self,
         observed: dict[str, float],
         uncertainties: dict[str, float],
-        nlive: int = 500,
-        dlogz: float = 0.01,
+        nlive: int = DEFAULT_NLIVE,
+        dlogz: float = DEFAULT_DLOGZ,
         verbose: bool = True,
+        seed: int | None = None,
         **dynesty_kwargs,
     ) -> dict:
-        """Run nested sampling."""
+        """Run nested sampling: one dynesty run. Returns its ln Z and the
+        genealogical-bootstrap error (dynesty's own logzerr in the
+        provenance, and used when the genealogy is unavailable). rwalk defaults to :func:`default_walks` steps at target
+        acceptance :data:`DEFAULT_FACC`; ``walks``/``facc`` in
+        ``dynesty_kwargs`` override them. ``seed`` makes the run reproducible.
+        """
         import dynesty
         from dynesty.utils import resample_equal
 
@@ -82,6 +120,7 @@ class IsochroneFitter:
         bc = self.bc_table
         obs = observed
         unc = uncertainties
+        self._last_obs, self._last_unc = observed, uncertainties
         is_binary = self._binary
         # ONE jitter term per photometric band (ARIADNE-style). The ordered
         # photometric bands (observed-dict order == the order the plan, the njit
@@ -92,6 +131,10 @@ class IsochroneFitter:
         prior.set_jitter_bands(_phot_bands)
         param_names = prior.param_names
         ext_kdes = self._external_kdes
+        # Jitter integrated out of the likelihood (quadrature) when the prior
+        # says so and there is photometry to carry it.
+        jitter_quad = (jitter_quadrature(*prior.jitter_range)
+                       if prior.jitter_marginal and prior.jitter_bands else None)
 
         # Precompute the parameter-independent part of the likelihood once
         # (single-star path only). The hot loop then skips rebuilding sets /
@@ -110,7 +153,8 @@ class IsochroneFitter:
             if not ext_kdes:
                 plan, _hp, _const = like_plan
                 try:
-                    njit_args = build_njit_args(interp, bc, prior, plan, _const)
+                    njit_args = build_njit_args(interp, bc, prior, plan, _const,
+                                                jitter_quad=jitter_quad)
                 except Exception:
                     njit_args = None
 
@@ -197,14 +241,14 @@ class IsochroneFitter:
                     log_age=log_age, feh=feh,
                     distance=distance, av=av,
                     observed=obs, uncertainties=unc,
-                    jitter=jitter,
+                    jitter=jitter, jitter_quad=jitter_quad,
                 )
             else:
                 plan, has_phot, const = like_plan
                 lnl = eval_likelihood_plan(
                     plan, has_phot, const, predicted, feh,
                     bc_table=bc, distance=distance, av=av,
-                    jitter=jitter,
+                    jitter=jitter, jitter_quad=jitter_quad,
                 )
 
             if not np.isfinite(lnl):
@@ -213,6 +257,15 @@ class IsochroneFitter:
             return lnl + lnp_eep + lnp_ext
 
         dynesty_kwargs.setdefault("sample", "rwalk")
+        if dynesty_kwargs["sample"] == "rwalk":
+            if dynesty_kwargs.get("walks") is None:
+                dynesty_kwargs["walks"] = default_walks(prior.ndim)
+            if dynesty_kwargs.get("facc") is None:
+                dynesty_kwargs["facc"] = DEFAULT_FACC
+
+        dynesty_kwargs.pop("rstate", None)
+        # One stream for the run, one for the posterior draws.
+        streams = np.random.SeedSequence(seed).spawn(2)
 
         def _run(bound: str | None):
             kw = dict(dynesty_kwargs)
@@ -223,9 +276,19 @@ class IsochroneFitter:
                 prior.prior_transform,
                 ndim=prior.ndim,
                 nlive=nlive,
+                rstate=np.random.default_rng(streams[0]),
                 **kw,
             )
+            # Copy genealogy for the ln Z error (lachesis/genealogy.py),
+            # serial or with a proposal pool; a failed hook leaves
+            # Skilling's error, with a warning.
+            try:
+                parent_of = record_dynesty_genealogy(s)
+            except Exception as e:
+                warnings.warn(HOOK_FAILED_WARNING.format(e), RuntimeWarning)
+                parent_of = None
             s.run_nested(dlogz=dlogz, print_progress=verbose)
+            s._lachesis_parent_of = parent_of
             return s
 
         # Dynesty's 'multi' bound calls scipy.cluster.vq.kmeans2 which has a
@@ -238,28 +301,105 @@ class IsochroneFitter:
         # scipy.cluster._vq. Workaround: retry with bound='single', which
         # uses a single ellipsoid and never calls kmeans2.
         try:
-            sampler = _run(bound=None)
+            sampler = _run(None)
         except IndexError as e:
             if "Out of bounds on buffer access" not in str(e):
                 raise
-            sampler = _run(bound="single")
+            sampler = _run("single")
         results = sampler.results
+        logz = float(results.logz[-1])
+        logzerr_skilling = float(results.logzerr[-1])
+        logzerr, err_method = genealogy_logz_err(
+            results, getattr(sampler, "_lachesis_parent_of", None),
+            int(np.random.SeedSequence(seed).generate_state(1)[0]),
+            logzerr_skilling)
 
         weights = np.exp(results.logwt - results.logz[-1])
         weights /= weights.sum()
-        samples = resample_equal(results.samples, weights)
+        post_rng = np.random.default_rng(streams[1])
+        samples = resample_equal(results.samples, weights, rstate=post_rng)
 
         derived = self._compute_derived(samples)
+        param_names = list(param_names)
+
+        if jitter_quad is not None:
+            # Restore the per-band ``<band>_noise`` posterior: one draw of
+            # j | theta, data per (equal-weight) posterior sample, appended
+            # under the sampled-jitter names so every consumer sees the same
+            # layout as a sampled-jitter fit.
+            draws = self._draw_jitter(samples, param_names, post_rng)
+            samples = np.hstack([samples, draws])
+            param_names += prior.jitter_names
+
+        from lachesis.provenance import fit_provenance
+        settings = {"engine": "dynesty", "version": str(dynesty.__version__),
+                    "nlive": int(nlive), "dlogz": float(dlogz),
+                    "bound": dynesty_kwargs.get("bound", "multi"),
+                    "sample": dynesty_kwargs.get("sample"),
+                    "walks": dynesty_kwargs.get("walks"),
+                    "facc": dynesty_kwargs.get("facc"),
+                    "seed": seed, "ndim": int(prior.ndim),
+                    "niter": int(results.niter),
+                    "ncall": int(np.sum(results.ncall)),
+                    "logzerr_method": err_method,
+                    "logzerr_skilling": logzerr_skilling}
+        provenance = fit_provenance(settings, prior)
 
         return {
             "samples": samples,
             "weights": weights,
-            "logz": results.logz[-1],
-            "logzerr": results.logzerr[-1],
+            "logz": logz,
+            "logzerr": logzerr,
             "derived": derived,
-            "param_names": list(param_names),
+            "param_names": param_names,
             "dynesty_results": results,
+            "provenance": provenance,
         }
+
+    def _draw_jitter(self, samples, param_names, rng):
+        """``(n, n_band)`` draws of each band's jitter given each sample."""
+        prior = self.prior
+        bands = prior.jitter_bands
+        obs = np.array([self._last_obs[b] for b in bands], dtype=float)
+        sig = np.array([self._last_unc[b] for b in bands], dtype=float)
+        idx = {n: i for i, n in enumerate(param_names)}
+        out = np.full((samples.shape[0], len(bands)), np.nan)
+        for n, th in enumerate(samples):
+            mags = self._predict_mags(th, idx)
+            if mags is None:
+                continue
+            pred = np.array([mags.get(b, np.nan) for b in bands])
+            out[n] = sample_jitter_conditional(obs - pred, sig,
+                                               prior.jitter_range, rng)
+        return out
+
+    def _predict_mags(self, th, idx):
+        """Apparent magnitudes at one parameter vector (None off grid)."""
+        bc = self.bc_table
+        i_dist, i_av = idx.get("distance"), idx.get("Av")
+        if bc is None or i_dist is None:
+            return None
+        dist = float(th[i_dist])
+        av = float(th[i_av]) if i_av is not None else 0.0
+        if not (dist > 0):
+            return None
+        eep, la, feh = float(th[idx["eep"]]), float(th[idx["log_age"]]), float(th[idx["feh"]])
+        if self._binary:
+            return binary_apparent_mags(
+                self.interp, bc=bc, eep_primary=eep,
+                eep_secondary=float(th[idx["eep_secondary"]]),
+                log_age=la, feh=feh, distance=dist, av=av)
+        vini = float(th[idx["vini"]]) if "vini" in idx else None
+        p = self.interp(eep=eep, log_age=la, feh=feh, vini=vini)
+        teff = p.get("Teff")
+        if teff is None or not np.isfinite(teff):
+            lt = p.get("log_Teff", np.nan)
+            teff = 10.0 ** lt if np.isfinite(lt) else np.nan
+        logg, mbol = p.get("log_g", np.nan), p.get("Mbol", np.nan)
+        if not (np.isfinite(teff) and np.isfinite(logg) and np.isfinite(mbol)):
+            return None
+        return bc.get_apparent_mag(mbol=mbol, teff=teff, logg=logg, feh=feh,
+                                   av=av, distance_pc=dist)
 
     def _compute_derived(self, samples: np.ndarray) -> dict[str, np.ndarray]:
         """Evaluate grid at each posterior sample (primary component)."""

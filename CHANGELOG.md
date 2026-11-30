@@ -1,5 +1,75 @@
 # Changelog
 
+## [1.0.14] - 2026-11-30
+
+### Fixed
+- **Dust maps download on a new machine.** `dustmaps.sfd.fetch()` (and the
+  other Dataverse fetches) get HTTP 403, because the Harvard Dataverse
+  refuses python-requests clients, so every Av lookup failed on a machine
+  without the map. `lachesis.dustdata` now holds each map file's MD5 and
+  its sources: SFD'98 from the sfddata mirror with the Dataverse
+  file-access URL as fallback, Lenz and Bayestar from the Dataverse, Planck
+  from the Planck Legacy Archive. `Star` and the librarian ensure the map
+  before querying it. Files go to `$LACHESIS_DUSTMAPS_DIR`, else the
+  directory of an existing dustmaps configuration, else
+  `~/.cache/lachesis/dustmaps`; when every source fails the error names the
+  file, its MD5 and `LACHESIS_DUSTMAPS_DIR`. The test suite and
+  `Dockerfile.test` use the same helper.
+- **Isochrone grids: initial mass is continuous along EEP** (lachesis-grids
+  0.0.10, now the minimum). The PARSEC, DSEP, BaSTI and YaPSI cubes are
+  rebuilt (`scripts/rebuild_*_eep.py`) so that mass is monotonic in EEP at
+  fixed age and each EEP is the same phase at every age. The older cubes
+  blended unrelated stars in 0.1-2.3% of trilinear cells (e.g. PARSEC at
+  [Fe/H] = 0, log t = 9.6 jumped 0.498 -> 0.623 Msun between EEP 354 and 355),
+  which corrugated the M-dwarf likelihood. YaPSI gains the 0.6, 0.75 and
+  1.25 Gyr age nodes. File names and columns are unchanged.
+- **Nested-sampling ln Z is reproducible between seeds** (port of MOIRAI
+  118f3bd). The per-band photometric jitter, log-uniform on (1e-3, 0.5) mag,
+  combined with ~1 mmag Gaia errors made one funnel per band that rwalk filled
+  differently on every run. The jitter is now integrated out of the likelihood
+  by 32-node Gauss-Legendre quadrature in ln j (same model, same prior, same
+  evidence; njit kernel, plan and binary paths), and each band's
+  `<band>_noise` is drawn from p(j | theta, data) after the fit and appended to
+  the samples. `Fitter.jitter_marginal = False` restores the sampled jitter.
+- **YaPSI leading mass clamps are out of grid.** Isochrones that start with a
+  constant-mass pad (0.6005 Msun, then a +0.2-0.6 Msun jump; 8 [Fe/H]=+0.4
+  isochrones stack a 1.9954 Msun block before it) are masked on load instead of
+  interpolated into a likelihood wall at the grid edge.
+- **A grid whose mass range the star lies outside leaves the BMA.** When at
+  least half the initial-mass posterior sits within max(0.03 Msun, 5%) of an
+  end of the grid's mass range, the grid is dropped (recorded in
+  `dropped_grids`), as the [Fe/H] rail drop does for metallicity. HD 216899
+  (~0.53 Msun) on YaPSI (tracks from 0.60 Msun) put 100% of its posterior
+  within 0.02 Msun of the floor, and its ln Z scattered by 1-7 nats between
+  seeds against a quoted 0.09.
+
+### Changed
+- **The ln Z error is honest, and therefore larger.** In 1.0.13 a grid's
+  ln Z scattered between seeds by more than dynesty's quoted error (up to
+  2x). Two causes. rwalk proposals had not decorrelated in the curved
+  age-EEP-[Fe/H] posterior: rwalk now takes max(50, 10 * ndim) steps (setup
+  slot 7 = `walks`, `None` = this default) at target acceptance 0.25 instead
+  of dynesty's 0.5. And every replacement starts from a copy of a live point,
+  so the live set is a branching population whose shares between separated
+  regions drift; Skilling's sqrt(H/n), which jitter_run and resample_run
+  reproduce, misses that. The reported error is now the genealogical
+  bootstrap over founder families (`lachesis/genealogy.py`, from DAEDALUS),
+  with dynesty's error kept as `provenance["sampler"]["logzerr_skilling"]`
+  and used when the genealogy cannot be recorded. The genealogy is also
+  recorded under a proposal pool (`pool=`, `queue_size > 1`), and a failed
+  hook warns before falling back. Expect larger ln Z errors
+  than 1.0.13 quoted. On HD 209458 and HD 216899 (nlive 2000, 12 seeds per
+  grid) the seed SD is 0.77-1.17 times the quoted error on every grid
+  (pooled rms z 0.96), at ~1.2M likelihood calls per fit
+  (tests/benchmarks/evidence_reproducibility.json). Defaults: nlive 2000
+  (was 500), dlogz 0.01. `Fitter.seed` seeds the run reproducibly (one
+  stream per grid).
+- **Provenance.** Every fit records the LACHESIS commit (`LACHESIS_COMMIT` for
+  non-git installs), the resolved sampler settings (walks, facc, seed, ncall,
+  niter, the ln Z error method and dynesty's own error) and the jitter
+  treatment in `result["provenance"]` and the `.nc`
+  attributes.
+
 ## [1.0.13] - 2026-11-27
 
 ### Changed

@@ -84,6 +84,7 @@ def binary_log_likelihood(
     observed: dict[str, float],
     uncertainties: dict[str, float],
     jitter=None,
+    jitter_quad=None,
 ) -> float:
     """Log-likelihood for a binary system.
 
@@ -145,7 +146,12 @@ def binary_log_likelihood(
         if not np.isfinite(pred):
             return -np.inf
 
-        if key in phot_bands:
+        if key in phot_bands and jitter_quad is not None:
+            # jitter integrated out over its log-uniform prior (quadrature).
+            from lachesis.likelihood import marginal_band_loglike
+            phot_k += 1
+            lnl += marginal_band_loglike(obs_val - pred, sigma, *jitter_quad)
+        elif key in phot_bands:
             # ONE jitter term per band, added in quadrature (combined-flux band).
             jk = jitter[phot_k] if jitter is not None else 0.0
             phot_k += 1

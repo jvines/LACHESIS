@@ -44,6 +44,14 @@ def _bma_grid_worker(name):
         return name, e
 
 
+def _result_param_names(results, fitters):
+    """Column names of the BMA samples: the first fitted grid's result names
+    (a jitter-marginal fit appends its <band>_noise draws after the sampled
+    parameters), else that grid's prior names."""
+    name, res = next(iter(results.items()))
+    return list(res.get("param_names") or fitters[name].prior.param_names)
+
+
 def _log_box(lo, hi):
     """log of a uniform prior's width, treating a zero width as a delta.
 
@@ -92,6 +100,50 @@ def _grid_min_logg(grid) -> float | None:
     lg = grid._data[..., cols.index("log_g")]
     lg = lg[np.isfinite(lg)]
     return float(lg.min()) if lg.size else None
+
+
+def _grid_mass_range(grid) -> tuple[float, float] | None:
+    """(min, max) finite initial mass in a loaded grid cube, after the
+    out-of-grid masks, or None if the grid has no initial_mass column."""
+    cols = list(grid.columns)
+    if "initial_mass" not in cols:
+        return None
+    m = grid._data[..., cols.index("initial_mass")]
+    m = m[np.isfinite(m)]
+    return (float(m.min()), float(m.max())) if m.size else None
+
+
+def _mass_edge_fraction(mi, lo: float, hi: float) -> float:
+    """Fraction of initial-mass posterior samples within max(0.03 Msun, 5%)
+    of either end of the grid's mass range [lo, hi]."""
+    mi = np.asarray(mi, float)
+    tol_lo = max(0.03, 0.05 * lo)
+    tol_hi = max(0.03, 0.05 * hi)
+    return float(np.mean((mi <= lo + tol_lo) | (mi >= hi - tol_hi)))
+
+
+def _mass_rail_split(results, grid_objects, threshold=0.5):
+    """Split per-grid fit results into (kept, railed) on the initial-mass
+    edge test: a grid is railed when at least ``threshold`` of its posterior
+    initial-mass samples sit within tolerance of an end of the grid's mass
+    range (:func:`_mass_edge_fraction`). ``railed`` holds
+    ``(name, fraction, m_lo, m_hi)``. Grids with no mass column or no
+    initial-mass posterior are kept."""
+    kept, railed = {}, []
+    for name, res in results.items():
+        rng_m = _grid_mass_range(grid_objects[name])
+        mi = np.asarray(
+            (res.get("derived") or {}).get("initial_mass", []), float)
+        mi = mi[np.isfinite(mi)]
+        if rng_m is None or mi.size == 0:
+            kept[name] = res
+            continue
+        frac = _mass_edge_fraction(mi, *rng_m)
+        if frac >= threshold:
+            railed.append((name, frac, *rng_m))
+        else:
+            kept[name] = res
+    return kept, railed
 
 
 _GRID_REGISTRY = {
@@ -198,6 +250,14 @@ class Fitter:
         # honest uncertainties. Log-uniform prior over (1e-3, 0.5) mag.
         self._fit_jitter = True
         self._jitter_range = (1e-3, 0.5)
+        # Integrate that jitter out of the likelihood by quadrature (default)
+        # rather than sampling it: a sampled log-uniform jitter makes one
+        # funnel per band, which nested sampling fills differently on every
+        # run (ln Z scattered by 0.4-1.3 nats between seeds). Same model, same
+        # evidence; the <band>_noise posterior is drawn after the fit.
+        self._jitter_marginal = True
+        # Seed for the nested-sampling random streams; None = fresh entropy.
+        self._seed = None
 
     # --- Properties with validation ---
 
@@ -296,6 +356,26 @@ class Fitter:
     @fit_jitter.setter
     def fit_jitter(self, value: bool):
         self._fit_jitter = bool(value)
+        self._initialized = False
+
+    @property
+    def jitter_marginal(self) -> bool:
+        """Whether the jitter is integrated out (True) or sampled (False)."""
+        return self._jitter_marginal
+
+    @jitter_marginal.setter
+    def jitter_marginal(self, value: bool):
+        self._jitter_marginal = bool(value)
+        self._initialized = False
+
+    @property
+    def seed(self):
+        """Seed for the nested-sampling random streams (None = random)."""
+        return self._seed
+
+    @seed.setter
+    def seed(self, value):
+        self._seed = None if value is None else int(value)
 
     @property
     def include_pms(self) -> bool:
@@ -770,6 +850,7 @@ class Fitter:
                 binary=self._binary,
                 imf=self._imf,
                 external_kdes=external_kdes,
+                jitter_marginal=self._jitter_marginal,
             )
 
         self._initialized = True
@@ -827,6 +908,10 @@ class Fitter:
             elif name.endswith("_noise"):
                 lbl = name[:-len("_noise")]
                 print(colored(f"{t3}{lbl:12s}  log-U({p.jit_lo:.3f}, {p.jit_hi:.2f}) mag", c))
+        if p.jitter_marginal:
+            for b in p.jitter_bands:
+                print(colored(f"{t3}{b:12s}  log-U({p.jit_lo:.3f}, {p.jit_hi:.2f}) mag, "
+                              f"integrated out", c))
         print()
 
     def fit(self):
@@ -848,7 +933,8 @@ class Fitter:
                 uncertainties=self._star.uncertainties,
                 nlive=setup["nlive"],
                 dlogz=setup["dlogz"],
-                sample=setup["sample"],
+                seed=self._grid_seed(name),
+                **self._dynesty_kwargs(setup),
                 **self._pool_kwargs(pool, threads),
             )
         finally:
@@ -882,6 +968,23 @@ class Fitter:
         """
         return None, 1
 
+    def _grid_seed(self, name):
+        """A per-grid seed derived from ``self.seed`` (None stays None), so
+        the grids of one BMA fit use independent random streams."""
+        if self._seed is None:
+            return None
+        import zlib
+        return int(np.random.SeedSequence(
+            [self._seed, zlib.crc32(name.encode())]).generate_state(1)[0])
+
+    @staticmethod
+    def _dynesty_kwargs(setup: dict) -> dict:
+        """Sampler knobs forwarded to dynesty (walks only when set)."""
+        kw = {"sample": setup["sample"]}
+        if setup.get("walks") is not None:
+            kw["walks"] = int(setup["walks"])
+        return kw
+
     @staticmethod
     def _pool_kwargs(pool, threads: int) -> dict:
         """Build the dynesty kwargs to forward when a pool exists.
@@ -900,7 +1003,8 @@ class Fitter:
             uncertainties=self._star.uncertainties,
             nlive=setup["nlive"],
             dlogz=setup["dlogz"],
-            sample=setup["sample"],
+            seed=self._grid_seed(name),
+            **self._dynesty_kwargs(setup),
             **self._pool_kwargs(pool, threads),
         )
 
@@ -1075,6 +1179,42 @@ class Fitter:
                 if self._bma and len(results) < 2:
                     self._bma = False
 
+        # A-posteriori mass-edge drop, the same test on initial mass. A star
+        # below a grid's lowest track (HD 216899, ~0.53 Msun, on YaPSI whose
+        # tracks start at 0.60 Msun) piles the posterior against the mass
+        # floor, where the likelihood is the jagged masked edge of the cube.
+        # That ln Z is neither meaningful nor reproducible (seed-to-seed SD of
+        # 1-7 nats against a quoted 0.09), so the grid leaves the BMA.
+        if len(results) > 1:
+            m_kept, m_railed = _mass_rail_split(results, self._grid_objects)
+            if m_railed and not m_kept:
+                warnings.warn(
+                    f"The initial-mass posterior railed against the grid mass "
+                    f"range on ALL {len(m_railed)} grid(s) for "
+                    f"{self._star.starname}: "
+                    + ", ".join(f"{n} ({f:.0%})" for n, f, _lo, _hi in m_railed)
+                    + ". No grid was dropped; the star lies outside every "
+                    "grid's mass range.",
+                    RuntimeWarning,
+                )
+            if m_railed and m_kept:
+                for name, frac, lo, hi in m_railed:
+                    self.dropped_grids.append(
+                        (name, "initial-mass posterior railed against grid "
+                               "mass range"))
+                    if self._verbose:
+                        warnings.warn(
+                            f"Grid '{name}' initial-mass posterior railed "
+                            f"against its mass range for "
+                            f"{self._star.starname} ({frac:.0%} of samples at "
+                            f"[{lo:.3f}, {hi:.3f}] Msun); excluded from BMA.",
+                            RuntimeWarning,
+                        )
+                results = m_kept
+                self._grids = [n for n in self._grids if n in results]
+                if self._bma and len(results) < 2:
+                    self._bma = False
+
         if self.dropped_grids and len(results) == 1:
             warnings.warn(
                 f"Only one grid ({next(iter(results))}) survived for "
@@ -1113,8 +1253,9 @@ class Fitter:
         )
 
         if self._verbose:
-            # Use first grid's param names for display
-            param_names = self._fitters[self._grids[0]].prior.param_names
+            # The fitted grids' column names (they include the post-fit
+            # <band>_noise draws of a jitter-marginal fit).
+            param_names = _result_param_names(results, self._fitters)
             display_summary(bma_result.samples, bma_result.derived, param_names)
             display_model_weights(bma_result)
             display_elapsed(t0)
@@ -1166,7 +1307,7 @@ class Fitter:
         # param_names from the first grid's prior, same across all BMA grids
         # by construction. Pass them through so save_summary_dat can write
         # the sampled-parameter rows (log_age, feh, distance, Av, eep, ...).
-        param_names = self._fitters[self._grids[0]].prior.param_names
+        param_names = _result_param_names(results, self._fitters)
         save_summary_dat(dat_path, {
             "samples": bma_result.samples,
             "derived": bma_result.derived,
@@ -1177,18 +1318,28 @@ class Fitter:
 
     @staticmethod
     def _parse_setup(setup: list) -> dict:
-        """Parse ARIADNE-format setup list into dict."""
+        """Parse ARIADNE-format setup list into dict.
+
+        ``['dynesty', nlive, dlogz, bound, sample, threads, dynamic, walks]``
+        (the MOIRAI grammar). Unset slots or ``None`` take the defaults.
+        """
+        from lachesis.sampler import DEFAULT_DLOGZ, DEFAULT_NLIVE
         defaults = {
             "engine": "dynesty",
-            "nlive": 500,
-            "dlogz": 0.01,
+            "nlive": DEFAULT_NLIVE,
+            "dlogz": DEFAULT_DLOGZ,
             "bound": "multi",
             "sample": "rwalk",
             "threads": 1,
             "dynamic": False,
+            "walks": None,
         }
         keys = list(defaults.keys())
+        if len(setup) > len(keys):
+            raise InputError(
+                f"setup takes at most {len(keys)} elements {keys}, "
+                f"got {len(setup)}")
         for i, val in enumerate(setup):
-            if i < len(keys):
+            if i < len(keys) and val is not None:
                 defaults[keys[i]] = val
         return defaults

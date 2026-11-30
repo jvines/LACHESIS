@@ -1722,8 +1722,8 @@ class Librarian:
         try:
             sfd = _DUSTMAP_CACHE.get("sfd")
             if sfd is None:
-                from dustmaps.sfd import SFDQuery
-                sfd = SFDQuery()
+                from lachesis.dustdata import dustmap_query
+                sfd = dustmap_query("SFD")
                 _DUSTMAP_CACHE["sfd"] = sfd
             coords = SkyCoord(self.ra, self.dec, unit=(u.deg, u.deg), frame='icrs')
             ebv = sfd(coords)
