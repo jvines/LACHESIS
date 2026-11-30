@@ -320,7 +320,8 @@ def save_sparse_v1(path, cube, feh_axis, age_axis, eep_axis):
             values.append(block)
     values = np.concatenate(values, axis=0).astype(np.float32)
     with h5py.File(path, "w") as f:
-        f.create_dataset("values", data=values, compression="gzip")
+        f.create_dataset("values", data=values, compression="gzip",
+                         compression_opts=9, shuffle=True)
         f.create_dataset("offsets", data=np.array(offsets, dtype=np.int32))
         f.create_dataset("lengths", data=np.array(lengths, dtype=np.int32))
         f.create_dataset("feh_values", data=feh_axis)
