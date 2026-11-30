@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **ln Z error counts the starting-volume noise of grid holes.** Where
+  part of the (eep, age, [Fe/H]) box has ln L = -inf, dynesty gets ln Z
+  right but starts at ln f_hat, a binomial estimate whose variance
+  (1 - f_hat) / k was in neither the genealogical nor Skilling's error
+  (seed scatter 1.39x the quoted error at f = 0.05). It is now added in
+  quadrature (`genealogy.dynesty_finite_fraction`; provenance
+  `ln_finite_fraction(_err)`).
+
 ## [1.0.14] - 2026-11-30
 
 ### Fixed
