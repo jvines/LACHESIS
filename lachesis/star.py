@@ -15,8 +15,8 @@ class ExtinctionError(LachesisError):
     """Raised when the line-of-sight Av cannot be obtained from any source.
 
     Use ``offline=True`` and pass ``Av=...`` explicitly to bypass dustmap
-    queries entirely, or install the SFD/Bayestar/Planck data files and
-    configure ``dustmaps.config['data_dir']`` before constructing a Star.
+    queries entirely. Otherwise the map's files are downloaded on first use
+    into ``$LACHESIS_DUSTMAPS_DIR`` (see :mod:`lachesis.dustdata`).
     """
 
 
@@ -240,7 +240,6 @@ class Star:
 
     def _query_extinction(self, dustmap='SFD'):
         """Query max line-of-sight Av from dustmaps (matching ARIADNE)."""
-        from importlib import import_module
         from astropy.coordinates import SkyCoord
         import astropy.units as u
 
@@ -250,16 +249,17 @@ class Star:
                 f"{sorted(self._DUSTMAPS)}. Pass Av=... explicitly to bypass."
             )
 
-        mod_path, cls_name = self._DUSTMAPS[dustmap]
+        from lachesis.dustdata import DustmapUnavailable, dustmap_query
         try:
-            mod = import_module(mod_path)
-            dmap = getattr(mod, cls_name)()
+            dmap = dustmap_query(dustmap)
+        except DustmapUnavailable as e:
+            raise ExtinctionError(str(e)) from e
         except Exception as e:
             raise ExtinctionError(
-                f"Dustmap '{dustmap}' could not be initialised ({type(e).__name__}: {e}). "
-                f"Either install the dust data (e.g. `python -c \"import dustmaps.sfd; "
-                f"dustmaps.sfd.fetch()\"`) and configure dustmaps.config['data_dir'], "
-                f"or pass Av=... explicitly when constructing the Star."
+                f"Dustmap '{dustmap}' could not be initialised "
+                f"({type(e).__name__}: {e}). Its files are looked for in "
+                f"$LACHESIS_DUSTMAPS_DIR (lachesis.dustdata); pass Av=... "
+                f"explicitly when constructing the Star to bypass."
             ) from e
 
         d = self.distance if self.distance is not None else 1000.0
@@ -276,8 +276,7 @@ class Star:
             elif dustmap == 'Bayestar':
                 ebvs = dmap(coords, mode='percentile', pct=[15, 50, 84])
                 if np.any(np.isnan(ebvs)):
-                    sfd_mod = import_module('dustmaps.sfd')
-                    ebv = sfd_mod.SFDQuery()(coords)
+                    ebv = dustmap_query('SFD')(coords)
                     self.Av = float(ebv) * _AV_PER_EBV_SFD
                 else:
                     mags = ebvs * _AV_BAYESTAR_FACTOR

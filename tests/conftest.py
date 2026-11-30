@@ -18,14 +18,14 @@ FULL_ISO = TEST_DATA / "MIST_v1.2_feh_p0.00_afe_p0.0_vvcrit0.4_full.iso"
 
 
 # The SFD'98 map that Star queries for the line-of-sight Av bound: baked into
-# the test image (Dockerfile.test, LACHESIS_DUSTMAPS_DIR) or fetched once into
-# ~/.cache/lachesis/dustmaps (tests/sfd.py).
+# the test image (Dockerfile.test, LACHESIS_DUSTMAPS_DIR) or fetched once
+# (lachesis.dustdata, the same path users take).
 @pytest.fixture(scope="session", autouse=True)
 def _sfd_dustmap():
     """Every Star built without an explicit Av queries SFD; make it present."""
-    from tests.sfd import ensure_sfd
+    from lachesis.dustdata import ensure_dustmap
 
-    ensure_sfd()
+    ensure_dustmap("SFD")
 
 
 @pytest.fixture(autouse=True)
