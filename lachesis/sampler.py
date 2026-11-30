@@ -19,17 +19,22 @@ from lachesis.likelihood import (
 )
 from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
+from lachesis.genealogy import genealogy_logz_err, record_dynesty_genealogy
 
-# ln Z and its error come from ONE dynesty run. Its logzerr (the volume-
-# shrinkage error, which jitter_run/resample_run reproduce) is exact for
-# independent constrained-prior draws; the excess seed-to-seed scatter seen
-# before was rwalk proposals that had not decorrelated in the curved
-# age-EEP-[Fe/H] posterior, not a wrong error formula. Longer, bolder walks fix
-# it: 10 steps per dimension (floor 50) at a target acceptance of 0.25 instead
-# of dynesty's 0.5 (larger steps). On HD 209458 and HD 216899, nlive 2000, 12
-# seeds per grid, the seed SD over the quoted error is 0.82-1.16 on every
-# grid (pooled rms z 1.00) at ~1.2M calls per fit, half the cost of the
-# previous four runs; tests/benchmarks/evidence_reproducibility.json.
+# ln Z and its error come from ONE dynesty run. Two things made a single run's
+# ln Z scatter between seeds by more than dynesty's quoted error. (1) rwalk
+# proposals that had not decorrelated in the curved age-EEP-[Fe/H] posterior;
+# longer, bolder walks fix it: 10 steps per dimension (floor 50) at a target
+# acceptance of 0.25 instead of dynesty's 0.5. (2) Every replacement starts
+# from a copy of a live point, so the live set is a branching population whose
+# shares between separated regions drift; Skilling's sqrt(H/n) (and
+# jitter_run/resample_run, which reproduce it) cannot see that. The reported
+# error is therefore the genealogical bootstrap over founder families
+# (lachesis/genealogy.py), with dynesty's error kept in the provenance. On
+# HD 209458 and HD 216899, nlive 2000, 12 seeds per grid, the seed SD over the
+# quoted error is 0.77-1.17 on every grid (pooled rms z 0.96) at ~1.2M calls
+# per fit, half the cost of the previous four runs;
+# tests/benchmarks/evidence_reproducibility.json.
 DEFAULT_NLIVE = 2000
 DEFAULT_DLOGZ = 0.01
 DEFAULT_FACC = 0.25
@@ -98,8 +103,9 @@ class IsochroneFitter:
         seed: int | None = None,
         **dynesty_kwargs,
     ) -> dict:
-        """Run nested sampling: one dynesty run, whose ln Z and logzerr are
-        returned. rwalk defaults to :func:`default_walks` steps at target
+        """Run nested sampling: one dynesty run. Returns its ln Z and the
+        genealogical-bootstrap error (dynesty's own logzerr in the
+        provenance, and used when the genealogy is unavailable). rwalk defaults to :func:`default_walks` steps at target
         acceptance :data:`DEFAULT_FACC`; ``walks``/``facc`` in
         ``dynesty_kwargs`` override them. ``seed`` makes the run reproducible.
         """
@@ -270,7 +276,16 @@ class IsochroneFitter:
                 rstate=np.random.default_rng(streams[0]),
                 **kw,
             )
+            # Copy genealogy for the ln Z error (lachesis/genealogy.py);
+            # serial proposals only, a failed hook leaves Skilling's error.
+            parent_of = None
+            if kw.get("pool") is None:
+                try:
+                    parent_of = record_dynesty_genealogy(s)
+                except Exception:
+                    parent_of = None
             s.run_nested(dlogz=dlogz, print_progress=verbose)
+            s._lachesis_parent_of = parent_of
             return s
 
         # Dynesty's 'multi' bound calls scipy.cluster.vq.kmeans2 which has a
@@ -290,7 +305,11 @@ class IsochroneFitter:
             sampler = _run("single")
         results = sampler.results
         logz = float(results.logz[-1])
-        logzerr = float(results.logzerr[-1])
+        logzerr_skilling = float(results.logzerr[-1])
+        logzerr, err_method = genealogy_logz_err(
+            results, getattr(sampler, "_lachesis_parent_of", None),
+            int(np.random.SeedSequence(seed).generate_state(1)[0]),
+            logzerr_skilling)
 
         weights = np.exp(results.logwt - results.logz[-1])
         weights /= weights.sum()
@@ -318,7 +337,9 @@ class IsochroneFitter:
                     "facc": dynesty_kwargs.get("facc"),
                     "seed": seed, "ndim": int(prior.ndim),
                     "niter": int(results.niter),
-                    "ncall": int(np.sum(results.ncall))}
+                    "ncall": int(np.sum(results.ncall)),
+                    "logzerr_method": err_method,
+                    "logzerr_skilling": logzerr_skilling}
         provenance = fit_provenance(settings, prior)
 
         return {
