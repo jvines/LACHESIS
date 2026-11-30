@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.14] - 2026-11-30
 
 ### Fixed
 - **Dust maps download on a new machine.** `dustmaps.sfd.fetch()` (and the
@@ -15,12 +15,6 @@
   `~/.cache/lachesis/dustmaps`; when every source fails the error names the
   file, its MD5 and `LACHESIS_DUSTMAPS_DIR`. The test suite and
   `Dockerfile.test` use the same helper.
-- **Genealogical ln Z error with a proposal pool.** A run given `pool=`
-  (and `queue_size > 1`) used to quote Skilling's error, which under-states
-  the scatter. The genealogy recorder now follows dynesty's proposal queue
-  (proposed in order in the main process, consumed first in, first out), so
-  every replacement keeps its parent; a failed hook falls back with a
-  warning instead of silently.
 - **Isochrone grids: initial mass is continuous along EEP** (lachesis-grids
   0.0.10, now the minimum). The PARSEC, DSEP, BaSTI and YaPSI cubes are
   rebuilt (`scripts/rebuild_*_eep.py`) so that mass is monotonic in EEP at
@@ -50,9 +44,9 @@
   seeds against a quoted 0.09.
 
 ### Changed
-- **One dynesty run per grid, with an honest error.** ln Z is the run's own.
-  Two effects made it scatter between seeds by more than dynesty's quoted
-  error (up to 2x). rwalk proposals had not decorrelated in the curved
+- **The ln Z error is honest, and therefore larger.** In 1.0.13 a grid's
+  ln Z scattered between seeds by more than dynesty's quoted error (up to
+  2x). Two causes. rwalk proposals had not decorrelated in the curved
   age-EEP-[Fe/H] posterior: rwalk now takes max(50, 10 * ndim) steps (setup
   slot 7 = `walks`, `None` = this default) at target acceptance 0.25 instead
   of dynesty's 0.5. And every replacement starts from a copy of a live point,
@@ -61,12 +55,15 @@
   reproduce, misses that. The reported error is now the genealogical
   bootstrap over founder families (`lachesis/genealogy.py`, from DAEDALUS),
   with dynesty's error kept as `provenance["sampler"]["logzerr_skilling"]`
-  and used when the genealogy cannot be recorded. On HD 209458 and HD 216899
-  (nlive 2000, 12 seeds per grid) the seed SD is 0.77-1.17 times the quoted
-  error on every grid (pooled rms z 0.96), at ~1.2M likelihood calls per
-  fit, half the cost of the previous four runs
-  (tests/benchmarks/evidence_reproducibility.json). Defaults nlive 2000,
-  dlogz 0.01. `Fitter.seed` seeds the run reproducibly (one stream per grid).
+  and used when the genealogy cannot be recorded. The genealogy is also
+  recorded under a proposal pool (`pool=`, `queue_size > 1`), and a failed
+  hook warns before falling back. Expect larger ln Z errors
+  than 1.0.13 quoted. On HD 209458 and HD 216899 (nlive 2000, 12 seeds per
+  grid) the seed SD is 0.77-1.17 times the quoted error on every grid
+  (pooled rms z 0.96), at ~1.2M likelihood calls per fit
+  (tests/benchmarks/evidence_reproducibility.json). Defaults: nlive 2000
+  (was 500), dlogz 0.01. `Fitter.seed` seeds the run reproducibly (one
+  stream per grid).
 - **Provenance.** Every fit records the LACHESIS commit (`LACHESIS_COMMIT` for
   non-git installs), the resolved sampler settings (walks, facc, seed, ncall,
   niter, the ln Z error method and dynesty's own error) and the jitter
