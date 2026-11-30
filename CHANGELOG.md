@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Fixed
+- **Isochrone grids: initial mass is continuous along EEP** (lachesis-grids
+  0.0.10, now the minimum). The PARSEC, DSEP, BaSTI and YaPSI cubes are
+  rebuilt (`scripts/rebuild_*_eep.py`) so that mass is monotonic in EEP at
+  fixed age and each EEP is the same phase at every age. The older cubes
+  blended unrelated stars in 0.1-2.3% of trilinear cells (e.g. PARSEC at
+  [Fe/H] = 0, log t = 9.6 jumped 0.498 -> 0.623 Msun between EEP 354 and 355),
+  which corrugated the M-dwarf likelihood. YaPSI gains the 0.6, 0.75 and
+  1.25 Gyr age nodes. File names and columns are unchanged.
 - **Nested-sampling ln Z is reproducible between seeds** (port of MOIRAI
   118f3bd). The per-band photometric jitter, log-uniform on (1e-3, 0.5) mag,
   combined with ~1 mmag Gaia errors made one funnel per band that rwalk filled
