@@ -10,6 +10,6 @@ COPY pyproject.toml /tmp/pp/pyproject.toml
 RUN cd /tmp/pp && uv pip install --system -r pyproject.toml --extra dev
 ENV LACHESIS_DUSTMAPS_DIR=/opt/dustmaps \
     NUMBA_CACHE_DIR=/tmp/numba MPLCONFIGDIR=/tmp/mpl OMP_NUM_THREADS=1
-COPY tests/sfd.py /tmp/pp/sfd.py
-RUN python /tmp/pp/sfd.py /opt/dustmaps && chmod -R a+rX /opt/dustmaps
+COPY lachesis/dustdata.py /tmp/pp/dustdata.py
+RUN python /tmp/pp/dustdata.py SFD /opt/dustmaps && chmod -R a+rX /opt/dustmaps
 RUN git config --system --add safe.directory '*'

@@ -156,10 +156,17 @@ We provide the following dustmaps (same as ARIADNE):
 - [Lenz, Hensley & Doré (2017)](https://arxiv.org/abs/1706.00011)
 - [Bayestar (2019)](https://ui.adsabs.harvard.edu/abs/2019ApJ...887...93G)
 
-**These maps are all implemented through the
-[dustmaps](https://dustmaps.readthedocs.io/en/latest/index.html) package and
-need to be downloaded. Instructions to download the dustmaps can be found in
-its documentation.**
+These maps are queried through the
+[dustmaps](https://dustmaps.readthedocs.io/en/latest/index.html) package.
+LACHESIS downloads the map it needs on first use and checks each file's MD5
+sum (`lachesis/dustdata.py`): SFD'98 from the
+[sfddata](https://github.com/kbarbary/sfddata) mirror with the Harvard
+Dataverse as fallback, the others from the Dataverse or the Planck Legacy
+Archive (`dustmaps.sfd.fetch()` itself gets HTTP 403 from the Dataverse).
+The files go to `$LACHESIS_DUSTMAPS_DIR`, or to the directory in your
+dustmaps configuration file, or to `~/.cache/lachesis/dustmaps`. Offline,
+put the files there yourself (the error names each file and its MD5 sum) or
+pre-fetch with `python -m lachesis.dustdata SFD`.
 
 ## From an ARIADNE result
 

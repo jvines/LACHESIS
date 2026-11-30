@@ -3,11 +3,18 @@
 ## [Unreleased]
 
 ### Fixed
-- **Test suite fetches the SFD'98 map.** `tests/conftest.py` points
-  dustmaps at `LACHESIS_DUSTMAPS_DIR` (or `~/.cache/lachesis/dustmaps`) and
-  downloads the map there when missing (`tests/sfd.py`, MD5-checked, from
-  the sfddata mirror because Dataverse refuses python-requests clients);
-  `Dockerfile.test` bakes it into the test image.
+- **Dust maps download on a new machine.** `dustmaps.sfd.fetch()` (and the
+  other Dataverse fetches) get HTTP 403, because the Harvard Dataverse
+  refuses python-requests clients, so every Av lookup failed on a machine
+  without the map. `lachesis.dustdata` now holds each map file's MD5 and
+  its sources: SFD'98 from the sfddata mirror with the Dataverse
+  file-access URL as fallback, Lenz and Bayestar from the Dataverse, Planck
+  from the Planck Legacy Archive. `Star` and the librarian ensure the map
+  before querying it. Files go to `$LACHESIS_DUSTMAPS_DIR`, else the
+  directory of an existing dustmaps configuration, else
+  `~/.cache/lachesis/dustmaps`; when every source fails the error names the
+  file, its MD5 and `LACHESIS_DUSTMAPS_DIR`. The test suite and
+  `Dockerfile.test` use the same helper.
 - **Genealogical ln Z error with a proposal pool.** A run given `pool=`
   (and `queue_size > 1`) used to quote Skilling's error, which under-states
   the scatter. The genealogy recorder now follows dynesty's proposal queue
