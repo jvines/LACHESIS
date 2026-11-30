@@ -84,7 +84,7 @@ def run(job):
     bs, bj, br = (bootstrap(res, np.random.default_rng(sd + 1)) if NB > 0
                   else (np.nan, np.nan, np.nan))
     out = {"star": star, "grid": grid, "seed": seed, "cfg": cfg,
-           "logz": float(res.logz[-1]), "logzerr": float(res.logzerr[-1]),
+           "logz": float(r["logz"]), "logzerr": float(r["logzerr"]), "logzerr_skilling": float(res.logzerr[-1]),
            "bs_err": bs, "jit_err": bj, "res_err": br,
            "H": float(res.information[-1]),
            "dupfrac": float(dupfrac(res)),

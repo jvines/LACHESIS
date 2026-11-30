@@ -225,10 +225,17 @@ def test_fit_appends_jitter_draws_and_records_provenance(mist_phot):
     assert np.all((jit >= JR[0]) & (jit <= JR[1]))
     # the 0.05-mag outlier band needs a jitter; the 1-mmag exact one does not
     assert np.median(jit[:, 3]) > 0.02
-    # ln Z and its error are the single run's
+    # ln Z is the single run's; its error the genealogical bootstrap, with
+    # dynesty's Skilling error kept in the provenance
     dr = res["dynesty_results"]
     assert res["logz"] == float(dr.logz[-1])
-    assert res["logzerr"] == float(dr.logzerr[-1])
+    sp = res["provenance"]["sampler"]
+    assert sp["logzerr_skilling"] == float(dr.logzerr[-1])
+    if sp["logzerr_method"] == "skilling":
+        assert res["logzerr"] == sp["logzerr_skilling"]
+    else:
+        assert sp["logzerr_method"] == "genealogy_bootstrap"
+        assert res["logzerr"] > 0
     assert "run_logz" not in res and "run_logzerr" not in res
     prov = res["provenance"]
     assert prov["lachesis_commit"]
@@ -289,6 +296,8 @@ def test_fit_runs_with_the_default_walks_and_facc(mist_phot):
     s = res["provenance"]["sampler"]
     assert s["sample"] == "rwalk"
     assert s["walks"] == max(50, 10 * f.prior.ndim) and s["facc"] == 0.25
+    assert s["logzerr_method"] == "genealogy_bootstrap"
+    assert res["logzerr"] > 0 and s["logzerr_skilling"] > 0
     res = f.fit(observed, unc, nlive=40, dlogz=2.0, verbose=False, seed=3,
                 walks=30, facc=0.5)
     s = res["provenance"]["sampler"]

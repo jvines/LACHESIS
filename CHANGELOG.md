@@ -24,20 +24,27 @@
   seeds against a quoted 0.09.
 
 ### Changed
-- **One dynesty run per grid, with an honest error.** ln Z and its error are
-  the run's own. dynesty's logzerr is right for independent constrained-prior
-  draws (jitter_run/resample_run give the same value); the excess
-  seed-to-seed scatter (up to 2x the quoted error) came from rwalk proposals
-  that had not decorrelated in the curved age-EEP-[Fe/H] posterior. rwalk now
-  takes max(50, 10 * ndim) steps (setup slot 7 = `walks`, `None` = this
-  default) at target acceptance 0.25 instead of dynesty's 0.5. On HD 209458
-  and HD 216899 (nlive 2000, 12 seeds per grid) the seed SD is 0.8-1.2 times
-  the quoted error on every grid, at ~1.2M likelihood calls per fit
+- **One dynesty run per grid, with an honest error.** ln Z is the run's own.
+  Two effects made it scatter between seeds by more than dynesty's quoted
+  error (up to 2x). rwalk proposals had not decorrelated in the curved
+  age-EEP-[Fe/H] posterior: rwalk now takes max(50, 10 * ndim) steps (setup
+  slot 7 = `walks`, `None` = this default) at target acceptance 0.25 instead
+  of dynesty's 0.5. And every replacement starts from a copy of a live point,
+  so the live set is a branching population whose shares between separated
+  regions drift; Skilling's sqrt(H/n), which jitter_run and resample_run
+  reproduce, misses that. The reported error is now the genealogical
+  bootstrap over founder families (`lachesis/genealogy.py`, from DAEDALUS),
+  with dynesty's error kept as `provenance["sampler"]["logzerr_skilling"]`
+  and used when the genealogy cannot be recorded. On HD 209458 and HD 216899
+  (nlive 2000, 12 seeds per grid) the seed SD is 0.77-1.17 times the quoted
+  error on every grid (pooled rms z 0.96), at ~1.2M likelihood calls per
+  fit, half the cost of the previous four runs
   (tests/benchmarks/evidence_reproducibility.json). Defaults nlive 2000,
   dlogz 0.01. `Fitter.seed` seeds the run reproducibly (one stream per grid).
 - **Provenance.** Every fit records the LACHESIS commit (`LACHESIS_COMMIT` for
   non-git installs), the resolved sampler settings (walks, facc, seed, ncall,
-  niter) and the jitter treatment in `result["provenance"]` and the `.nc`
+  niter, the ln Z error method and dynesty's own error) and the jitter
+  treatment in `result["provenance"]` and the `.nc`
   attributes.
 
 ## [1.0.13] - 2026-11-27
