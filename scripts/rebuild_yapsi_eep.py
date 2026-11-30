@@ -323,7 +323,8 @@ def build_and_save(tracks_by_feh, fehs, ages_gyr, out_path):
         fh.attrs["storage"] = "sparse_v1"
         fh.attrs["columns"] = COLUMNS
         fh.attrs["shape"] = cube.shape
-        fh.create_dataset("values", data=values, compression="gzip")
+        fh.create_dataset("values", data=values, compression="gzip",
+                          compression_opts=9, shuffle=True)
         fh.create_dataset("offsets", data=np.array(offsets, np.int32))
         fh.create_dataset("lengths", data=np.array(lengths, np.int32))
         fh.create_dataset("feh_values", data=feh_axis)
