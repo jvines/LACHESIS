@@ -5,6 +5,8 @@ grid interpolation). Since dynesty's prior_transform can only encode
 analytic priors, the IMF*dm_deep weight is folded into the log-likelihood.
 """
 
+import warnings
+
 import numpy as np
 
 from lachesis.binary import binary_apparent_mags, binary_log_likelihood
@@ -19,7 +21,8 @@ from lachesis.likelihood import (
 )
 from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
-from lachesis.genealogy import genealogy_logz_err, record_dynesty_genealogy
+from lachesis.genealogy import (HOOK_FAILED_WARNING, genealogy_logz_err,
+                                record_dynesty_genealogy)
 
 # ln Z and its error come from ONE dynesty run. Two things made a single run's
 # ln Z scatter between seeds by more than dynesty's quoted error. (1) rwalk
@@ -276,14 +279,14 @@ class IsochroneFitter:
                 rstate=np.random.default_rng(streams[0]),
                 **kw,
             )
-            # Copy genealogy for the ln Z error (lachesis/genealogy.py);
-            # serial proposals only, a failed hook leaves Skilling's error.
-            parent_of = None
-            if kw.get("pool") is None:
-                try:
-                    parent_of = record_dynesty_genealogy(s)
-                except Exception:
-                    parent_of = None
+            # Copy genealogy for the ln Z error (lachesis/genealogy.py),
+            # serial or with a proposal pool; a failed hook leaves
+            # Skilling's error, with a warning.
+            try:
+                parent_of = record_dynesty_genealogy(s)
+            except Exception as e:
+                warnings.warn(HOOK_FAILED_WARNING.format(e), RuntimeWarning)
+                parent_of = None
             s.run_nested(dlogz=dlogz, print_progress=verbose)
             s._lachesis_parent_of = parent_of
             return s
