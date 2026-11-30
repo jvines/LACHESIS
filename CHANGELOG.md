@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Fixed
+- **Test suite fetches the SFD'98 map.** `tests/conftest.py` points
+  dustmaps at `LACHESIS_DUSTMAPS_DIR` (or `~/.cache/lachesis/dustmaps`) and
+  downloads the map there when missing (`tests/sfd.py`, MD5-checked, from
+  the sfddata mirror because Dataverse refuses python-requests clients);
+  `Dockerfile.test` bakes it into the test image.
 - **Isochrone grids: initial mass is continuous along EEP** (lachesis-grids
   0.0.10, now the minimum). The PARSEC, DSEP, BaSTI and YaPSI cubes are
   rebuilt (`scripts/rebuild_*_eep.py`) so that mass is monotonic in EEP at
