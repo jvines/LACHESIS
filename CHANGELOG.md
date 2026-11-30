@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **Genealogical ln Z error with a proposal pool.** A run given `pool=`
+  (and `queue_size > 1`) used to quote Skilling's error, which under-states
+  the scatter. The genealogy recorder now follows dynesty's proposal queue
+  (proposed in order in the main process, consumed first in, first out), so
+  every replacement keeps its parent; a failed hook falls back with a
+  warning instead of silently.
 - **Isochrone grids: initial mass is continuous along EEP** (lachesis-grids
   0.0.10, now the minimum). The PARSEC, DSEP, BaSTI and YaPSI cubes are
   rebuilt (`scripts/rebuild_*_eep.py`) so that mass is monotonic in EEP at
