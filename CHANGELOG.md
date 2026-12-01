@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+- **BMA samples every grid over the union box.** `initialize()` truncated
+  log age to the interval every selected grid covers (log age >= 9.0
+  whenever dartmouth or basti is in the set), which removed the young
+  solutions on HD 216899. The new `Fitter.prior_box = "union"` (default)
+  samples every grid over one log-age / [Fe/H] box, the union of the
+  grids' axes clipped to `age_range` / `feh_range`, with ln L = -inf where
+  a grid has no models; its ln Z carries the coverage fraction as ln f
+  (dynesty's starting volume, error from `dynesty_finite_fraction`) and
+  the weights compare evidences on that one box. EEP stays on each grid's
+  own range; a single-metallicity grid stays pinned to its node.
+  `prior_box = "intersection"` reproduces the earlier box.
+
 ### Fixed
 - **ln Z error counts the starting-volume noise of grid holes.** Where
   part of the (eep, age, [Fe/H]) box has ln L = -inf, dynesty gets ln Z

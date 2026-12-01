@@ -52,6 +52,44 @@ def _result_param_names(results, fitters):
     return list(res.get("param_names") or fitters[name].prior.param_names)
 
 
+#: Shared log-age / [Fe/H] prior boxes of a multi-grid BMA (``Fitter.prior_box``).
+PRIOR_BOX_MODES = ("union", "intersection")
+
+
+def _shared_prior_box(mode, age_range, feh_range, grids):
+    """The log-age and [Fe/H] boxes the grids share, as ``(age, feh)``.
+
+    ``"union"``: the union of the grids' axes, clipped to the requested
+    ranges. A grid then has ln L = -inf on the part it does not cover, so its
+    evidence carries its coverage fraction ln f and every weight is computed
+    on the same prior box. A single-node [Fe/H] axis does not widen the union
+    (it is padded constant over +-5 dex and stays pinned to its node).
+
+    ``"intersection"``: the earlier box. Log age is the interval every grid
+    covers; [Fe/H] is ``None`` (each grid is clamped to its own axis).
+    """
+    ages = [np.asarray(g.age_values, dtype=float) for g in grids]
+    if mode == "intersection":
+        lo = max([age_range[0]] + [float(a[0]) for a in ages])
+        hi = min([age_range[1]] + [float(a[-1]) for a in ages])
+        return (lo, hi), None
+    age = (max(age_range[0], min(float(a[0]) for a in ages)),
+           min(age_range[1], max(float(a[-1]) for a in ages)))
+    if not age[0] < age[1]:
+        raise InputError(
+            f"no grid has log-age support inside age_range {tuple(age_range)}")
+    fehs = [np.asarray(g.feh_values, dtype=float) for g in grids]
+    fehs = [f for f in fehs if len(f) > 1]
+    if not fehs:
+        return age, None
+    feh = (max(feh_range[0], min(float(f[0]) for f in fehs)),
+           min(feh_range[1], max(float(f[-1]) for f in fehs)))
+    if not feh[0] < feh[1]:
+        # a pinned or inverted feh_range: leave it to the per-grid clamp
+        return age, None
+    return age, feh
+
+
 def _log_box(lo, hi):
     """log of a uniform prior's width, treating a zero width as a delta.
 
@@ -224,6 +262,14 @@ class Fitter:
         # the age_range setter for e.g. grid-systematics experiments.
         self._age_range = (8.0, 10.1399)
         self._feh_range = (-2.0, 0.5)
+        # Shared log-age / [Fe/H] prior box of a multi-grid BMA. "union"
+        # (default): every grid samples the union of the grids' axes (clipped
+        # to age_range / feh_range) and has ln L = -inf where it has no
+        # models, so its evidence carries its coverage fraction ln f and the
+        # weights compare evidences on one box. "intersection": the earlier
+        # box (log age truncated to the interval every grid covers, [Fe/H] to
+        # each grid's own axis), kept to reproduce older runs.
+        self._prior_box = "union"
         self._bc_system = None
         self._parsed_setup = None
         self._initialized = False
@@ -400,6 +446,18 @@ class Fitter:
     @feh_range.setter
     def feh_range(self, r):
         self._feh_range = tuple(r)
+
+    @property
+    def prior_box(self) -> str:
+        """``"union"`` (default) or ``"intersection"``; see :data:`PRIOR_BOX_MODES`."""
+        return self._prior_box
+
+    @prior_box.setter
+    def prior_box(self, mode: str):
+        if mode not in PRIOR_BOX_MODES:
+            raise InputError(
+                f"prior_box must be one of {PRIOR_BOX_MODES}, got {mode!r}")
+        self._prior_box = mode
 
     @property
     def bc_system(self) -> str | None:
@@ -790,23 +848,18 @@ class Fitter:
             self._grid_objects = {k: v for k, v in self._grid_objects.items() if k in kept_g}
             self._interpolators = {k: v for k, v in self._interpolators.items() if k in kept_g}
 
-        # Common-measure age support. BMA compares evidences, so every grid
-        # must integrate over the SAME age interval or a grid is rewarded
-        # purely for the extent of its axis. The ceiling was already equalised
-        # by the _age_range default sitting below every grid's maximum; the
-        # floor was not -- each grid fell back to its own native minimum, so
-        # mist/parsec sampled from 8.0 while dartmouth/basti started at 9.0.
-        # Intersect across the SELECTED grids: the default five-grid set is
-        # pinned to 9.0 by dartmouth/basti, while a deliberate mist+parsec
-        # selection keeps the full young range.
-        common_age_lo = max(
-            [self._age_range[0]]
-            + [float(self._grid_objects[n].age_values[0]) for n in self._grids]
-        )
-        common_age_hi = min(
-            [self._age_range[1]]
-            + [float(self._grid_objects[n].age_values[-1]) for n in self._grids]
-        )
+        # Shared log-age / [Fe/H] prior box (prior_box). BMA compares
+        # evidences, so every grid must be weighed on the SAME prior. "union"
+        # (default): every grid samples the union of the selected grids' axes
+        # and its missing coverage is ln L = -inf, which the sampler counts as
+        # ln f in its evidence (dartmouth/basti stop at log age 9.0; the
+        # intersection truncated every grid there and removed the young
+        # solutions on HD 216899). "intersection": the earlier box -- log age
+        # is the interval every selected grid covers and [Fe/H] is clamped to
+        # each grid's own axis below.
+        (common_age_lo, common_age_hi), union_feh = _shared_prior_box(
+            self._prior_box, self._age_range, self._feh_range,
+            [self._grid_objects[n] for n in self._grids])
 
         # Build IsochroneFitter per grid
         for name in self._grids:
@@ -824,10 +877,14 @@ class Fitter:
                 pms_max = getattr(grid, "pms_eep_max", None)
                 if pms_max is not None:
                     eep_lo = int(grid.eep_range[0])
-            # Clamp [Fe/H] to each grid's actual coverage; age uses the
-            # common-measure interval computed above.
-            grid_feh_lo = max(self._feh_range[0], float(grid.feh_values[0]))
-            grid_feh_hi = min(self._feh_range[1], float(grid.feh_values[-1]))
+            # [Fe/H]: the shared union box, except on a single-node axis
+            # (pinned to its node) and under "intersection" (clamped to the
+            # grid's own axis). Age uses the shared interval computed above.
+            if union_feh is not None and len(grid.feh_values) > 1:
+                grid_feh_lo, grid_feh_hi = union_feh
+            else:
+                grid_feh_lo = max(self._feh_range[0], float(grid.feh_values[0]))
+                grid_feh_hi = min(self._feh_range[1], float(grid.feh_values[-1]))
             grid_age_lo = common_age_lo
             grid_age_hi = common_age_hi
             # Rotation range for grids with a Vini axis (e.g. STAREVOL)
@@ -1235,7 +1292,10 @@ class Fitter:
         # compare marginal likelihoods rather than coverage. Non-uniform priors
         # (Gaussian/KDE [Fe/H]) are already normalised, so they are left as-is.
         # This shifts each log-evidence by a constant and does not touch the
-        # per-grid posteriors.
+        # per-grid posteriors. Under prior_box="union" the log-age and [Fe/H]
+        # boxes are the same for every grid, so their terms are a common
+        # constant and only the grid-native EEP term moves the weights; a
+        # grid's missing coverage is already in its ln Z as ln f.
         for _name, _res in results.items():
             _p = self._fitters[_name].prior
             _off = _log_box(_p.eep_lo, _p.eep_hi)
