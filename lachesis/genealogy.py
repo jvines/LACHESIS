@@ -46,7 +46,7 @@ from __future__ import annotations
 import numpy as np
 
 __all__ = ["GenealogyBootstrap", "dynesty_finite_fraction", "founders", "genealogy_logz_err",
-           "record_dynesty_genealogy"]
+           "record_dynesty_genealogy", "release_dynesty_genealogy"]
 
 
 def founders(birth: np.ndarray, parent: np.ndarray) -> np.ndarray:
@@ -237,6 +237,23 @@ def record_dynesty_genealogy(sampler):
         return out
 
     return parent_of
+
+
+_HOOKED = ("propose_live", "_fill_queue", "_get_point_value", "_new_point")
+
+
+def release_dynesty_genealogy(sampler):
+    """Take the hooks of :func:`record_dynesty_genealogy` off ``sampler``.
+
+    The hooks are closures stored on the sampler that refer back to it, a
+    reference cycle. A finished sampler holds every dead point of its run
+    (hundreds of MB at nlive 2000), and a cycle keeps it alive until the
+    cyclic collector next runs a full pass, which in a long batch of fits
+    is rarely soon enough. Call this once the run is done; ``parent_of``
+    stays valid.
+    """
+    for name in _HOOKED:
+        sampler.__dict__.pop(name, None)
 
 
 GENEALOGY_REPLICAS = 200
