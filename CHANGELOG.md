@@ -2,17 +2,7 @@
 
 ## [Unreleased]
 
-### Fixed
-- **Memory grew by about 1 GB per fit in a process that runs many fits.**
-  The copy-genealogy hooks that `record_dynesty_genealogy` puts on the
-  dynesty sampler are closures stored on it that refer back to it, so every
-  finished sampler (all of its dead points: nlive 2000, five grids) sat in a
-  reference cycle until a full garbage-collection pass, which in a long
-  numeric batch comes too late. `IsochroneFitter.fit` now takes the hooks off
-  with `release_dynesty_genealogy` as soon as the run ends, also when it
-  raises. RSS over six fits (nlive 1000, five grids, cyclic GC not forced):
-  1.6, 2.6, 3.5, 4.4, 5.3, 6.0 GB before; 1.57, 1.58, 1.58, 1.62, 1.64, 1.61 GB after
-  (`scripts/mem_growth.py`, `tests/test_memory_release.py`).
+## [1.0.15] - 2026-12-01
 
 ### Changed
 - **BMA samples every grid over the union box.** `initialize()` truncated
@@ -28,6 +18,16 @@
   `prior_box = "intersection"` reproduces the earlier box.
 
 ### Fixed
+- **Memory grew by about 1 GB per fit in a process that runs many fits.**
+  The copy-genealogy hooks that `record_dynesty_genealogy` puts on the
+  dynesty sampler are closures stored on it that refer back to it, so every
+  finished sampler (all of its dead points: nlive 2000, five grids) sat in a
+  reference cycle until a full garbage-collection pass, which in a long
+  numeric batch comes too late. `IsochroneFitter.fit` now takes the hooks off
+  with `release_dynesty_genealogy` as soon as the run ends, also when it
+  raises. RSS over six fits (nlive 1000, five grids, cyclic GC not forced):
+  1.6, 2.6, 3.5, 4.4, 5.3, 6.0 GB before; 1.57, 1.58, 1.58, 1.62, 1.64, 1.61 GB after
+  (`scripts/mem_growth.py`, `tests/test_memory_release.py`).
 - **ln Z error counts the starting-volume noise of grid holes.** Where
   part of the (eep, age, [Fe/H]) box has ln L = -inf, dynesty gets ln Z
   right but starts at ln f_hat, a binomial estimate whose variance
