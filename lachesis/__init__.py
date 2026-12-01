@@ -5,7 +5,7 @@ try:
 
     __version__ = _version("astroLACHESIS")
 except Exception:
-    __version__ = "1.0.14"
+    __version__ = "1.0.15"
 
 from lachesis.star import Star
 from lachesis.fitter import Fitter
