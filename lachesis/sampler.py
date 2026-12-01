@@ -23,7 +23,8 @@ from lachesis.loglike_njit import loglike_kernel, build_njit_args
 from lachesis.prior import IsochronePrior
 from lachesis.genealogy import (HOOK_FAILED_WARNING, dynesty_finite_fraction,
                                 genealogy_logz_err,
-                                record_dynesty_genealogy)
+                                record_dynesty_genealogy,
+                                release_dynesty_genealogy)
 
 # ln Z and its error come from ONE dynesty run. Two things made a single run's
 # ln Z scatter between seeds by more than dynesty's quoted error. (1) rwalk
@@ -288,7 +289,10 @@ class IsochroneFitter:
             except Exception as e:
                 warnings.warn(HOOK_FAILED_WARNING.format(e), RuntimeWarning)
                 parent_of = None
-            s.run_nested(dlogz=dlogz, print_progress=verbose)
+            try:
+                s.run_nested(dlogz=dlogz, print_progress=verbose)
+            finally:
+                release_dynesty_genealogy(s)
             s._lachesis_parent_of = parent_of
             return s
 
