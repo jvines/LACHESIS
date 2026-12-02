@@ -14,7 +14,7 @@ internal symbols are also re-exported so the existing test suite can
 import them without churn.
 """
 
-__all__ = ["Librarian"]
+__all__ = ["Librarian", "dr3_to_dr4_id", "dr4_to_dr3_id"]
 
 from ._api import (
     CatalogDef,
@@ -25,6 +25,8 @@ from ._api import (
     MagSpec,
     Vizier,
     XMatch,
+    dr3_to_dr4_id,
+    dr4_to_dr3_id,
     _CATALOGS,
     _CONE_ONLY_FALLBACK,
     _STANDARD_CATALOGS,
