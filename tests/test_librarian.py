@@ -367,7 +367,7 @@ class TestGaiaParams:
         p_qc.start()
 
         try:
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
         finally:
             for p in patches.values():
                 try:
@@ -489,7 +489,7 @@ class TestEsaGaiaFallback:
         patches["esa"] = patch.object(_lib_api, "_esa_first_row", side_effect=esa)
         mocks = {k: p.start() for k, p in patches.items()}
         try:
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
         finally:
             for p in patches.values():
                 p.stop()
@@ -606,7 +606,7 @@ class TestCrossmatch:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
         return lib
 
@@ -639,7 +639,7 @@ class TestCrossmatch:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None) as mock_xm,
         ):
-            Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             # XMatch should have been called for the fallback
             assert mock_xm.called
 
@@ -691,7 +691,7 @@ class TestFetchTESS:
             ),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
         assert lib.tic_id == 999
         assert "TESS" in lib.magnitudes
@@ -730,7 +730,7 @@ class TestFetchTESS:
             ),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
         assert "TESS" not in lib.magnitudes
 
@@ -764,7 +764,7 @@ class TestLibrarianIntegration:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            return Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            return Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
     def test_all_properties_populated(self):
         lib = self._make_full_lib()
@@ -816,7 +816,8 @@ class TestLibrarianIntegration:
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
             lib = Librarian(
-                0.0, 0.0, gaia_id=12345, verbose=False, ignore=["TESS"]
+                0.0, 0.0, gaia_id=12345, release="DR3", verbose=False,
+                ignore=["TESS"]
             )
 
         # TESS should not have been queried via MAST
@@ -840,7 +841,7 @@ class TestLibrarianIntegration:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            Librarian(0.0, 0.0, verbose=False)
+            Librarian(0.0, 0.0, release="DR3", verbose=False)
 
 
 # ── Spectroscopic query tests ────────────────────────────────────
@@ -1001,7 +1002,7 @@ def _make_spectroscopic_lib(
         patch("lachesis.librarian.Catalogs.query_region", return_value=None),
         patch("lachesis.librarian.XMatch.query", return_value=None),
     ):
-        lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+        lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
     # Inject IDs post-init for testing individual query methods
     for k, v in ids.items():
@@ -1313,7 +1314,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             # Need to inject 2MASS ID and re-run
             lib._ids["2MASS"] = "12345678+1234567"
             lib._spectroscopic_params = None
@@ -1349,7 +1350,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             lib._spectroscopic_params = None
             with patch.object(
                 _cds.MirroredVizier, "query_constraints",
@@ -1378,7 +1379,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
 
         assert lib.spectroscopic_params is None
 
@@ -1403,7 +1404,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             lib._ids["RAVE"] = "RAVE_OBS_001"
             lib._spectroscopic_params = None
             with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
@@ -1433,7 +1434,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             lib._ids["2MASS"] = "12345678+1234567"
             lib._spectroscopic_params = None
             with patch.object(
@@ -1474,7 +1475,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             lib._spectroscopic_params = None
             with patch("lachesis.librarian.Vizier.query_constraints", side_effect=qc):
                 lib._query_spectroscopic_priors()
@@ -1511,7 +1512,7 @@ class TestSpectroscopicPriority:
             patch("lachesis.librarian.Catalogs.query_region", return_value=None),
             patch("lachesis.librarian.XMatch.query", return_value=None),
         ):
-            lib = Librarian(0.0, 0.0, gaia_id=12345, verbose=False)
+            lib = Librarian(0.0, 0.0, release="DR3", gaia_id=12345, verbose=False)
             lib._ids["2MASS"] = "12345678+1234567"
             lib._ids["RAVE"] = "RAVE_OBS_001"
             lib._spectroscopic_params = None

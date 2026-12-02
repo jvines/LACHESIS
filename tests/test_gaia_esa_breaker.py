@@ -83,7 +83,7 @@ def test_librarian_construction_raises_when_gaia_unreachable():
     with patch.object(_cds, "MirroredVizier", _vizier_with(exc=Exception("down"))), \
             patch.object(_api, "_esa_first_row", return_value=None):
         with pytest.raises(GaiaQueryError):
-            Librarian(10.0, -20.0, verbose=False)
+            Librarian(10.0, -20.0, release="DR3", verbose=False)
 
 
 def test_librarian_method_uses_the_shared_helper():
