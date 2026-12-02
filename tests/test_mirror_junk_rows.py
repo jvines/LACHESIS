@@ -88,7 +88,11 @@ def test_bj_distance_rejects_masked_and_non_finite():
 
 def _bare_lib(**attrs):
     lib = Librarian.__new__(Librarian)
+    lib.gaia_release = "DR3"
+    lib._dr3_id = None
     lib._gaia_id = 6112358006954796416
+    lib._dr3_id = 6112358006954796416
+    lib._dr3_id = 6112358006954796416
     lib._coord = SkyCoord(205.7289, -41.4013, unit="deg")
     lib._search_radius = 3.0 * u.arcsec
     lib._ignore = set()
@@ -311,7 +315,7 @@ def test_tic_from_vizier_matches_the_gaia_id_and_skips_dispositions():
 
 
 def test_tess_comes_from_vizier_when_mast_fails():
-    lib = _bare_lib(_gaia_id=5117251502218279552)
+    lib = _bare_lib(_gaia_id=5117251502218279552, _dr3_id=5117251502218279552)
     with patch.object(_api.Catalogs, "query_region",
                       side_effect=Exception("MAST down")), \
             patch.object(_cds, "_cone", return_value=_tic82_cone()):
@@ -322,7 +326,7 @@ def test_tess_comes_from_vizier_when_mast_fails():
 
 
 def test_tic_missing_from_a_mirror_answer_is_a_failure():
-    lib = _bare_lib(_gaia_id=5117251502218279552)
+    lib = _bare_lib(_gaia_id=5117251502218279552, _dr3_id=5117251502218279552)
     _cds.breaker.trip(_api._PRIMARY_VIZIER, "test")
     with patch.object(_api.Catalogs, "query_region",
                       side_effect=Exception("MAST down")), \

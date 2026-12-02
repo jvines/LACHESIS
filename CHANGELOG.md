@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+- **Gaia DR4 is the default release.** `Librarian`, `Star` and `lachesis.fit`
+  take `release="DR4"` (default) or `"DR3"`. DR4 reads the source row
+  (`gaiadr4.gaia_source`, with the `nss_acceleration_astro` and
+  `nss_two_body_orbit` astrometry joined in for the sources whose parallax,
+  proper motion and RUWE are NULL in `gaia_source`, a DR4 known issue) and
+  FLAME (`gaiadr4.ap_xp`) from the ESA archive; VizieR has no DR4, and there is
+  no fallback to DR3 values. Parallax is corrected by subtracting
+  `tentative_parallax_bias` (Lindegren+21 stays for DR3), the magnitudes get the
+  v3.5 passband offsets (G +0.0036, BP +0.0060, RP 0), and the DR3-only
+  Riello+21 corrections are not applied. DR3 ids for the best_neighbour
+  crossmatches, Bailer-Jones and the DR3-keyed catalogue lookups come from
+  `gaiadr4.dr3_neighbourhood` (probable match, else identical id, else the
+  lookups are skipped). `Librarian.gaia_release`, `Librarian.dr3_id` and
+  `Star.gaia_release` record what was used; a Simbad "Gaia DR3" id is mapped to
+  DR4 in `fit`.
+
 ## [1.0.15] - 2026-12-01
 
 ### Changed

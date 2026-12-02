@@ -37,7 +37,7 @@ class Star:
     """Observed stellar properties for isochrone fitting.
 
     Matches ARIADNE's Star interface: provide a name, RA, DEC, and optionally
-    a Gaia DR3 ID. The Librarian runs internally to retrieve photometry,
+    a Gaia source id. The Librarian runs internally to retrieve photometry,
     parallax, and spectroscopic priors automatically.
 
     Parameters
@@ -47,7 +47,7 @@ class Star:
     ra, dec : float
         Right ascension and declination in degrees.
     g_id : int, optional
-        Gaia DR3 source_id. Bypasses cone search for high-PM stars.
+        Gaia source_id of ``release``. Bypasses cone search for high-PM stars.
     magnitudes : dict, optional
         Pre-computed magnitudes dict {filter: (mag, err)}. If provided,
         skips the automatic photometry retrieval.
@@ -63,6 +63,9 @@ class Star:
         Maximum extinction in V band.
     verbose : bool
         Print retrieval progress (default True).
+    release : {"DR4", "DR3"}
+        Gaia data release for astrometry, photometry and FLAME parameters
+        (default "DR4"; "DR3" keeps the VizieR path with Lindegren+21).
 
     Examples
     --------
@@ -90,11 +93,14 @@ class Star:
         verbose: bool = True,
         dustmap: str = 'SFD',
         offline: bool = False,
+        release: str = "DR4",
     ):
         self.starname = starname
         self.ra = ra
         self.dec = dec
         self.g_id = g_id
+        self.gaia_release = str(release).upper()
+        self.g_dr3_id = None  # DR3 id for DR3-keyed lookups (set by the Librarian)
         self.external_posteriors = {}  # populated by from_ariadne()
         self.feh_posterior = None       # populated by from_ariadne()
         # Archive queries that errored or timed out: their data is missing,
@@ -107,7 +113,10 @@ class Star:
                 c = display_banner(starname)
                 print(colored(f'\t\t*** LOOKING UP ARCHIVAL INFORMATION ***', c))
             from lachesis.librarian import Librarian
-            lib = Librarian(ra, dec, gaia_id=g_id, verbose=verbose)
+            lib = Librarian(ra, dec, gaia_id=g_id, release=release,
+                            verbose=verbose)
+            self.gaia_release = getattr(lib, "gaia_release", self.gaia_release)
+            self.g_dr3_id = getattr(lib, "dr3_id", None)
             self.failed_queries = list(getattr(lib, "failed_queries", []))
             if self.failed_queries:
                 logger.warning(
