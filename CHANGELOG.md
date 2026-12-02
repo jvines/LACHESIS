@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-02
+
 ### Changed
 - **Gaia DR4 is the default release.** `Librarian`, `Star` and `lachesis.fit`
   take `release="DR4"` (default) or `"DR3"`. DR4 reads the source row
