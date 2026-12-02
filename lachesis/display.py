@@ -63,7 +63,7 @@ def display_retrieved_photometry(star, c=None):
         print(colored(
             f'{_T3}BJ Distance : {star.distance:.1f} +/- {star.distance_e:.1f} pc', c))
     if star.g_id is not None:
-        print(colored(f'{_T3}Gaia DR3 ID : {star.g_id}', c))
+        print(colored(f'{_T3}Gaia {getattr(star, "gaia_release", "DR3")} ID : {star.g_id}', c))
     if star.Av is not None:
         print(colored(f'{_T3}Maximum Av : {star.Av:.3f}', c))
     print()

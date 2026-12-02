@@ -5,7 +5,7 @@ try:
 
     __version__ = _version("astroLACHESIS")
 except Exception:
-    __version__ = "1.0.15"
+    __version__ = "1.1.0"
 
 from lachesis.star import Star
 from lachesis.fitter import Fitter
@@ -14,7 +14,7 @@ from lachesis.plotter import ISOPlotter
 
 def fit(starname, ra=None, dec=None, gaia_id=None,
         grids=None, bma=True, nlive=2000, dlogz=0.01, verbose=True,
-        seed=None):
+        seed=None, release="DR4"):
     """One-liner isochrone BMA fit.
 
     Parameters
@@ -24,7 +24,8 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
     ra, dec : float, optional
         Coordinates in degrees. If not given, resolved from starname via Simbad.
     gaia_id : int, optional
-        Gaia DR3 source_id. Bypasses cone search for high-PM stars.
+        Gaia source_id of ``release``. Bypasses cone search for high-PM stars.
+        A "Gaia DR3" id from Simbad is mapped to DR4 when release is "DR4".
     grids : list of str, optional
         Grid names. Default: ["mist", "parsec", "dartmouth", "basti", "yapsi",
         "geneva"].
@@ -38,6 +39,8 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
         Print progress.
     seed : int, optional
         Seed for the nested-sampling random streams (reproducible fits).
+    release : {"DR4", "DR3"}
+        Gaia data release (default "DR4").
 
     Returns
     -------
@@ -67,9 +70,10 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
                         f"Could not resolve '{starname}' via Simbad: {e}"
                     )
             ra, dec = coord.ra.deg, coord.dec.deg
-            # Try to get Gaia DR3 ID from Simbad if not provided
+            # Try to get the Gaia DR3 ID from Simbad if not provided
             if gaia_id is None:
                 try:
+                    import warnings
                     import requests
                     from astroquery.simbad import Simbad
                     from .librarian import _cds
@@ -80,13 +84,23 @@ def fit(starname, ra=None, dec=None, gaia_id=None,
                             if "Gaia DR3" in rid:
                                 gaia_id = int(rid.split()[-1])
                                 break
+                    if gaia_id is not None and str(release).upper() == "DR4":
+                        from .librarian import dr3_to_dr4_id
+                        dr4 = dr3_to_dr4_id(gaia_id)
+                        if dr4:
+                            gaia_id = dr4
+                        else:
+                            warnings.warn(
+                                f"No Gaia DR4 counterpart of DR3 {gaia_id} "
+                                f"found (or the archive failed); resolving by position", stacklevel=2)
+                            gaia_id = None
                 except (NameResolveError, ValueError, KeyError,
                         requests.RequestException) as e:
                     # Simbad lookup failed for the Gaia ID; carry on with
                     # ra/dec only.
-                    import warnings
                     warnings.warn(f"Simbad ID lookup failed: {e}", stacklevel=2)
-        star = Star(starname, ra, dec, g_id=gaia_id, verbose=verbose)
+        star = Star(starname, ra, dec, g_id=gaia_id, verbose=verbose,
+                    release=release)
 
     f = Fitter()
     f.star = star
