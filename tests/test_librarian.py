@@ -561,6 +561,8 @@ class TestEsaGaiaFallback:
         failing = MagicMock()
         failing.return_value.query_region.side_effect = Exception("CDS down")
         lib = Librarian.__new__(Librarian)
+        lib.gaia_release = "DR3"
+        lib._dr3_id = None
         lib._gaia_id = None
         lib._coord = _lib_api.SkyCoord(ra=10.0, dec=-20.0, unit="deg")
         lib._search_radius = 3.0 * _lib_api.u.arcsec
@@ -1035,6 +1037,7 @@ class TestQueryAPOGEE:
         seen = _fake_mirrored(monkeypatch, {"III/286/catalog": [t]})
         lib = _make_spectroscopic_lib()
         lib._gaia_id = 12345
+        lib._dr3_id = 12345
         result = lib._query_apogee()
 
         assert seen["catalog"] == "III/286/catalog"
@@ -1086,6 +1089,7 @@ class TestQueryAPOGEE:
         _fake_mirrored(monkeypatch, {})
         lib = _make_spectroscopic_lib()
         lib._gaia_id = 12345
+        lib._dr3_id = 12345
         assert lib._query_apogee() is None
 
     def test_apogee_query_failure(self, monkeypatch):
@@ -1097,6 +1101,7 @@ class TestQueryAPOGEE:
         monkeypatch.setattr(_cds.MirroredVizier, "query_constraints", boom)
         lib = _make_spectroscopic_lib()
         lib._gaia_id = 12345
+        lib._dr3_id = 12345
         assert lib._query_apogee() is None
 
 
@@ -1106,6 +1111,7 @@ class TestQueryGALAH:
             monkeypatch, {"J/MNRAS/506/150/stars": [_make_galah_row()]})
         lib = _make_spectroscopic_lib()
         lib._gaia_id = 12345
+        lib._dr3_id = 12345
         result = lib._query_galah()
 
         assert seen["catalog"] == "J/MNRAS/506/150/stars"
@@ -1550,6 +1556,7 @@ def test_query_survey_live(gaia_id, method):
     (J/MNRAS/506/150/stars), filtered on GaiaEDR3."""
     lib = _make_spectroscopic_lib()
     lib._gaia_id = gaia_id
+    lib._dr3_id = gaia_id
     res = getattr(lib, method)()
     assert res is not None
     assert 3000 < res["teff"] < 8000 and res["logg"] is not None
@@ -1725,6 +1732,7 @@ def test_hypatia_first_live_hd209458():
     assert query_hypatia_star(6031016407317733376) is None
     lib = _make_spectroscopic_lib()
     lib._gaia_id = 1779546757669063552
+    lib._dr3_id = 1779546757669063552
     lib._ids = {}
     lib._query_spectroscopic_priors()
     sp = lib._spectroscopic_params

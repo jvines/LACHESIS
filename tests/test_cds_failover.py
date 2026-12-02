@@ -353,13 +353,14 @@ def test_star_name_lookup_goes_through_simbad_failover(monkeypatch):
         pass
 
     class FakeStar:
-        def __init__(self, name, ra, dec, g_id=None, verbose=False):
+        def __init__(self, name, ra, dec, g_id=None, verbose=False,
+                     release="DR4"):
             captured["g_id"] = g_id
             raise Stop
 
     monkeypatch.setattr(lachesis, "Star", FakeStar)
     with pytest.raises(Stop):
-        lachesis.fit("HD 1")
+        lachesis.fit("HD 1", release="DR3")
     assert calls["args"] == ("query_objectids", ("HD 1",))
     assert captured["g_id"] == 123456789
 
@@ -371,9 +372,12 @@ def test_tycho_id_reads_the_tycho_column_not_gaias():
     xm = Table({"angDist": [0.5], "Source": [7], "TYC2_1": ["1707-00767-1"],
                 "TYC1": [1707], "TYC2": [767], "TYC3": [1]})
     lib = _api.Librarian.__new__(_api.Librarian)
+    lib.gaia_release = "DR3"
+    lib._dr3_id = None
     lib._coord = SkyCoord(1 * u.deg, 2 * u.deg)
     lib._search_radius = 3 * u.arcsec
     lib._gaia_id = 7
+    lib._dr3_id = 7
     lib._ignore = ()
     lib._ids = {}
     lib._magnitudes = {}

@@ -88,12 +88,14 @@ def test_librarian_construction_raises_when_gaia_unreachable():
 
 def test_librarian_method_uses_the_shared_helper():
     lib = Librarian.__new__(Librarian)
+    lib.gaia_release = "DR3"
+    lib._dr3_id = None
     lib._gaia_id = None
     lib._coord = COORD
     lib._search_radius = RADIUS
     with patch.object(_api, "_resolve_source_id", return_value=42) as helper:
         lib._resolve_gaia_id()
-    helper.assert_called_once_with(COORD, RADIUS)
+    helper.assert_called_once_with(COORD, RADIUS, "DR3")
     assert lib._gaia_id == 42
 
 
@@ -146,7 +148,10 @@ def test_success_resets_breaker(real_esa):
 def test_crossmatch_goes_straight_to_fallback_while_esa_is_down():
     _cds.breaker.trip(_ESA_HOST, "test")
     lib = Librarian.__new__(Librarian)
+    lib.gaia_release = "DR3"
+    lib._dr3_id = None
     lib._gaia_id = 99
+    lib._dr3_id = 99
     lib._ids = {}
     lib._ignore = set()
     with patch.object(_api, "_esa_table") as tq, \
