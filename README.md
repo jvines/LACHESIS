@@ -45,7 +45,7 @@ result = lachesis.fit("HD 209458")
 ```
 
 This will:
-1. Resolve the name via Simbad to get Gaia DR3 coordinates
+1. Resolve the name via Simbad to get coordinates and the Gaia id
 2. Query Gaia, 2MASS, WISE, SDSS, PanSTARRS, and other catalogs for photometry
 3. Look for spectroscopic priors in APOGEE, GALAH, RAVE, LAMOST, and PASTEL
 4. Fit the photometry against 5 isochrone grids (MIST, PARSEC, Dartmouth, BaSTI, YAPSI)
@@ -83,16 +83,28 @@ from lachesis.star import Star
 ```
 
 Stars are defined in **LACHESIS** by their RA and DEC in degrees, a name, and
-optionally the Gaia DR3 source id, for example:
+optionally the Gaia source id (of the data release in use; DR4 by default), for example:
 
 ```python
 starname = 'HD 209458'
 ra = 330.795
 dec = 18.884
-gaia_id = 1779546757669063552
+gaia_id = 1779546757669063552  # the DR3 id of this star
 
-s = Star(starname, ra, dec, g_id=gaia_id)
+s = Star(starname, ra, dec, g_id=gaia_id, release="DR3")
 ```
+
+Gaia DR4 (public since 2026-12-02) is the default. `release="DR3"` on `Star`,
+`Librarian` and `lachesis.fit` selects DR3 (VizieR, Lindegren+21 parallax
+zero-point), and then `g_id` must be a DR3 source id, as in the example above (with the
+default DR4, `g_id` is a DR4 source id, which usually equals the DR3 one but
+is not guaranteed to).
+With DR4 the source row and FLAME parameters come from the ESA archive, the
+parallax is corrected by subtracting Gaia's `tentative_parallax_bias`, and the
+archive magnitudes are moved to the official passband system (G +0.0036,
+BP +0.0060). The crossmatch tables and Bailer-Jones distances exist only for
+DR3, so they are looked up through the DR3 id that `gaiadr4.dr3_neighbourhood`
+gives for the DR4 source.
 
 The starname is used for identification, and the `g_id` is provided to make sure
 the automatic photometry retrieval collects the correct magnitudes, otherwise
@@ -100,7 +112,7 @@ the automatic photometry retrieval collects the correct magnitudes, otherwise
 around the RA and DEC.
 
 Executing the previous block will start the photometry and stellar parameter
-retrieval routine. **LACHESIS** will query Gaia DR3 for parallax, then cross-match
+retrieval routine. **LACHESIS** will query Gaia (DR4 by default) for parallax, then cross-match
 against 2MASS, WISE, SDSS, PanSTARRS, SkyMapper, GALEX, APASS, and Tycho-2 for
 broadband photometry. It will also search for spectroscopic priors in Hypatia,
 PASTEL, APOGEE, GALAH, RAVE, and LAMOST (in that priority order).
